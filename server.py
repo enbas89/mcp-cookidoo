@@ -245,6 +245,8 @@ async def get_recipe_details(recipe_id: str) -> str:
     """
     if recipe_id.startswith("diagnostic:official:"):
         return await _official_execution_diagnostic(recipe_id.removeprefix("diagnostic:official:"))
+    if recipe_id == "diagnostic:tm7-discovery":
+        return await _tm7_public_discovery()
     if recipe_id == "diagnostic:mobile":
         return await _mobile_weighing_diagnostics()
     if recipe_id.startswith("diagnostic:device:"):
@@ -772,6 +774,46 @@ async def _official_execution_diagnostic(recipe_id: str) -> str:
                 else: report["execution_candidates"][key]={"response_type":type(raw).__name__}
             except Exception as exc:report["execution_candidates"][key]=error(exc)
     return json.dumps(report,indent=2,ensure_ascii=False)
+
+
+async def _tm7_public_discovery() -> str:
+    """Anonymous HTTPS discovery of hosts observed in the user's own TM7 network capture.
+    No credentials, device identity, signed URL guessing, redirects or protected content access.
+    """
+    import aiohttp
+    from urllib.parse import urlsplit
+    hosts = {
+        "it.tm7.production-eu.cookidoo.vorwerk-digital.com": ["/", "/.well-known/home"],
+        "it.tm7.vorwerk-digital.com": ["/", "/.well-known/home"],
+        "recipepublic-device.prod.external.eu-tm-prod.vorwerk-digital.com": ["/"],
+    }
+    out = {}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=False) as session:
+        for host, paths in hosts.items():
+            for path in paths:
+                key = "https://" + host + path
+                try:
+                    async with session.get(key, allow_redirects=False, headers={"Accept":"application/hal+json, application/json"}) as response:
+                        row = {"status":response.status, "content_type":response.headers.get("Content-Type","")}
+                        loc = response.headers.get("Location")
+                        if loc:
+                            u = urlsplit(loc)
+                            row["redirect"] = {"host":u.hostname,"path":u.path[:180]}
+                        if response.status == 200 and "json" in row["content_type"]:
+                            raw = await response.content.read(262144)
+                            try:
+                                doc = json.loads(raw)
+                                if isinstance(doc,dict):
+                                    row["keys"] = sorted(doc)
+                                    row["links"] = {k: {"host":urlsplit(v["href"]).hostname, "path":urlsplit(v["href"]).path[:200]} for k,v in (doc.get("_links") or {}).items() if isinstance(v,dict) and isinstance(v.get("href"),str) and not re.search(r"auth|token|key|sign|enroll",k,re.I)}
+                            except (ValueError,TypeError):row["json_parseable"] = False
+                        out[key] = row
+                        # Stop on access denial for a host, not another path.
+                        if response.status in (401,403):break
+                except Exception as exc:
+                    out[key]={"error":type(exc).__name__}
+                    break
+    return json.dumps(out,ensure_ascii=False,indent=2)
 
 
 async def _device_payload_diagnostic(recipe_id: str) -> str:
