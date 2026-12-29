@@ -20,7 +20,11 @@ from cookidoo_api import (
     ThermomixMachineType,
 )
 from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
-from cookidoo_api.exceptions import CookidooRequestException
+from cookidoo_api.exceptions import (
+    CookidooException,
+    CookidooParseException,
+    CookidooRequestException,
+)
 from cookidoo_api.helpers import (
     cookidoo_custom_recipe_from_json,
     cookidoo_search_result_from_json,
@@ -53,26 +57,128 @@ _PATCH_SECTIONS = (
 class SectionedCookidoo(Cookidoo):
     """Send Cookidoo custom-recipe changes in independently accepted sections."""
 
-    async def _patch_custom_recipe(self, recipe_id, payload, operation):
+    @staticmethod
+    def _http_status(exc: CookidooRequestException) -> int | None:
+        status = getattr(exc.__cause__, "status", None)
+        return status if isinstance(status, int) else None
+
+    async def _wait_for_new_recipe(self, recipe_id: str) -> CookidooCustomRecipe:
+        """Wait briefly for Cookidoo to expose the newly created recipe."""
+        delays = (1.5, 2.0, 4.0)
+        for index, delay in enumerate(delays):
+            await asyncio.sleep(delay)
+            try:
+                return await self.get_custom_recipe(recipe_id)
+            except CookidooRequestException as exc:
+                # A freshly created resource can be temporarily unavailable.
+                # Never retry authentication/authorization failures or rate limits.
+                if self._http_status(exc) not in (400, 404) or index == len(delays) - 1:
+                    raise
+        raise AssertionError("Unreachable recipe readiness state")
+
+    async def create_custom_recipe(
+        self, recipe: CookidooCreateCustomRecipe
+    ) -> CookidooCustomRecipe:
+        """Create exactly one stub, then safely populate that same recipe ID."""
+        self._validate_custom_recipe_image(recipe.image)
+        # Build/validate before the POST, just as cookidoo-api 0.19 does.
+        payload = self._build_custom_recipe_payload(
+            name=recipe.name,
+            ingredients=recipe.ingredients,
+            steps=recipe.instructions,
+            servings=recipe.serving_size,
+            active_time=recipe.active_time,
+            total_time=recipe.total_time,
+            hints=recipe.hints,
+            machine_types=recipe.tools or [ThermomixMachineType.TM7],
+            unit_text=recipe.unit_text,
+            image=recipe.image,
+            image_owned_by_user=recipe.image is not None,
+            work_status=recipe.work_status,
+            requires_annotations_check=recipe.requires_annotations_check,
+        )
+        self._validate_patch_fields(payload)
+        await self._ensure_endpoints()
+        url = self.api_endpoint / self._path(
+            "customer-recipes:recipe-create"
+        ).format(**self._cfg.localization.__dict__)
+        try:
+            created = self._ensure_mapping(
+                await self._request_json(
+                    "post", url, "create custom recipe",
+                    json={"recipeName": recipe.name},
+                    headers={"CONTENT-TYPE": "application/json"},
+                ),
+                "create custom recipe",
+            )
+        except CookidooException as exc:
+            # A POST with an ambiguous result must not be repeated blindly.
+            raise CookidooRequestException(
+                "Creation did not return a confirmed recipe ID. "
+                "Check the recipe list before attempting to create it again."
+            ) from exc
+        recipe_id = created.get("recipeId")
+        if not isinstance(recipe_id, str) or not recipe_id:
+            raise CookidooParseException(
+                "No recipe ID returned. Check the recipe list before creating it again."
+            )
+
+        try:
+            existing = await self._wait_for_new_recipe(recipe_id)
+            # The POST already saved the name. A redundant name PATCH is unnecessary.
+            if existing.name == recipe.name:
+                payload = {key: value for key, value in payload.items() if key != "name"}
+            await self._patch_sections(
+                recipe_id, payload, "update custom recipe", freshly_created=True
+            )
+            return await self.get_custom_recipe(recipe_id)
+        except CookidooException as exc:
+            raise CookidooRequestException(
+                f"Recipe ID {recipe_id} was created, but saving or verification failed: "
+                f"{exc} Use update_custom_recipe with this ID; do not create another recipe."
+            ) from exc
+
+    @staticmethod
+    def _validate_patch_fields(payload) -> None:
         known_keys = {key for section in _PATCH_SECTIONS for key in section}
         if unknown_keys := set(payload) - known_keys:
             raise ValueError(f"Unrecognized Cookidoo recipe fields: {sorted(unknown_keys)}")
 
+    async def _patch_custom_recipe(self, recipe_id, payload, operation):
+        await self._patch_sections(recipe_id, payload, operation)
+
+    async def _patch_sections(self, recipe_id, payload, operation, *, freshly_created=False):
+        self._validate_patch_fields(payload)
+        first_section = True
         for keys in _PATCH_SECTIONS:
             section = {key: payload[key] for key in keys if key in payload}
             if not section:
                 continue
             try:
-                await super()._patch_custom_recipe(recipe_id, section, operation)
+                try:
+                    await super()._patch_custom_recipe(recipe_id, section, operation)
+                except CookidooRequestException as exc:
+                    # Only the first write to a newly created recipe can receive
+                    # one bounded retry for the observed transient 400/404.
+                    if (
+                        not freshly_created
+                        or not first_section
+                        or self._http_status(exc) not in (400, 404)
+                    ):
+                        raise
+                    await asyncio.sleep(2.0)
+                    await self.get_custom_recipe(recipe_id)
+                    await super()._patch_custom_recipe(recipe_id, section, operation)
             except CookidooRequestException as exc:
-                status = getattr(exc.__cause__, "status", None)
-                status_text = f" (HTTP {status})" if isinstance(status, int) else ""
+                status = self._http_status(exc)
+                status_text = f" (HTTP {status})" if status is not None else ""
                 fields = ", ".join(section)
                 # Do not log request/response bodies or authentication data.
                 raise CookidooRequestException(
                     f"{operation.capitalize()} failed in section {fields}{status_text}. "
                     "Earlier sections may have been saved; reload the recipe before retrying."
                 ) from exc
+            first_section = False
 
 
 @dataclass(frozen=True)
