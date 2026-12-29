@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from cookidoo_service import CookidooService, load_cookidoo_settings
 from guided import from_raw
+from recipe_images import decode_cover
 from schemas import CustomRecipe, Step
 
 PROMPTS_DIR = Path(__file__).parent
@@ -47,7 +48,14 @@ mcp = FastMCP(
         "write recipes in Italian; use one separate guided step per ingredient weighing or "
         "ingredient addition, and a separate guided step for every machine operation. "
         "Never combine ingredient weighing with a cooking preset in the same step by default. "
-        "Link the full visible ingredient quantity and name to its exact ingredient-list entry."
+        "Link the full visible ingredient quantity and name to its exact ingredient-list entry. "
+        "For every new recipe, generate a realistic dish-specific original cover with the "
+        "available image-generation tool (or use a user-supplied authorized photo). Show the "
+        "recipe and cover to the user for approval; then upload both together. Pass the "
+        "actual JPEG/PNG base64 bytes in cover_image_base64 inside recipe_json. Never invent "
+        "base64 or a photo URL. Only skip the photo when the user explicitly requests it, "
+        "using without_image: true. For existing recipes preserve the cover unless the user "
+        "requests a change; use set_custom_recipe_image for photo-only updates."
     ),
     lifespan=lifespan,
 )
@@ -241,7 +249,8 @@ async def get_custom_recipe(recipe_id: str) -> str:
         "total_time": max(1, round(r.total_time / 60)),
         "hints": r.hints or None,
     }
-    return f"URL: {r.url}\n\n{json.dumps(recipe, indent=2, ensure_ascii=False)}"
+    return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n\n"
+            f"{json.dumps(recipe, indent=2, ensure_ascii=False)}")
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -297,25 +306,55 @@ async def generate_recipe_structure(
     return recipe.model_dump_json(indent=2)
 
 
+def _cover_bytes(value: str) -> bytes:
+    try:
+        return decode_cover(value)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def _recipe_object(value: str) -> dict:
+    try:
+        obj = json.loads(value)
+    except (TypeError, ValueError):
+        raise ToolError("Invalid recipe data: expected JSON object.") from None
+    if not isinstance(obj, dict):
+        raise ToolError("Invalid recipe data: expected JSON object.")
+    return obj
+
+
 @mcp.tool(annotations=WRITE)
 async def upload_custom_recipe(recipe_json: str) -> str:
     """
     Create a brand new custom recipe on the user's Cookidoo account.
 
-    Only call this after the user explicitly approved the recipe.
+    Only call this after the user explicitly approved the recipe and cover.
+    Every new recipe requires an original generated or user-provided photo by default.
+    Add cover_image_base64 (actual JPEG/PNG bytes, max 10 MB) to the validated recipe JSON.
+    Do not invent image data. If and only if the user requests no cover, add
+    without_image: true instead. Do not retry creation if an ID was already returned.
 
     Args:
-        recipe_json: The validated recipe JSON from generate_recipe_structure
+        recipe_json: Validated recipe JSON with cover_image_base64 (or explicit without_image).
     """
-    recipe = _parse_recipe_json(recipe_json)
+    data = _recipe_object(recipe_json)
+    image = data.pop("cover_image_base64", None)
+    opt_out = data.pop("without_image", False)
+    if not isinstance(opt_out, bool) or (image is not None and opt_out):
+        raise ToolError("Specify a cover or without_image: true, not both.")
+    recipe = _parse_recipe_json(json.dumps(data))
+    if image is None and not opt_out:
+        raise ToolError("Generate a cover and include cover_image_base64 before upload.")
+    cover = _cover_bytes(image) if image is not None else None
     try:
-        created = await _get_service().create_custom_recipe(recipe)
+        created = await _get_service().create_custom_recipe(recipe, cover=cover)
     except Exception as e:
         raise ToolError(f"Upload failed: {e}") from e
-    return f"Recipe '{created.name}' created.\nRecipe ID: {created.id}\nURL: {created.url}"
+    return (f"Recipe '{created.name}' created.\nRecipe ID: {created.id}\nURL: {created.url}\n"
+            f"Cover: {getattr(created, 'image', None) or 'none'}")
 
 
-@mcp.tool(annotations={**WRITE, "destructiveHint": True, "idempotentHint": True})
+@mcp.tool(annotations={**WRITE, "destructiveHint": True, "idempotentHint": False})
 async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
     """
     Replace the content of an existing custom recipe on Cookidoo.
@@ -325,14 +364,38 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
 
     Args:
         recipe_id: The custom recipe ID returned by list_custom_recipes
-        recipe_json: The full, validated recipe JSON (same format as upload_custom_recipe)
+        recipe_json: The full, validated recipe JSON without image bytes. For photo-only changes,
+            use set_custom_recipe_image or JSON containing only cover_image_base64.
     """
+    data = _recipe_object(recipe_json)
+    # Also support a photo-only JSON object for clients caching the old MCP tool schema.
+    if set(data) == {"cover_image_base64"}:
+        return await _apply_recipe_cover(recipe_id, _cover_bytes(data["cover_image_base64"]))
     recipe = _parse_recipe_json(recipe_json)
     try:
         updated = await _get_service().update_custom_recipe(recipe_id, recipe)
     except Exception as e:
         raise ToolError(f"Update failed: {e}") from e
     return f"Recipe '{updated.name}' updated.\nRecipe ID: {updated.id}\nURL: {updated.url}"
+
+
+async def _apply_recipe_cover(recipe_id: str, cover: bytes) -> str:
+    try:
+        updated = await _get_service().set_custom_recipe_image(recipe_id, cover)
+    except Exception as e:
+        raise ToolError(f"Cover update failed: {e}") from e
+    return (f"Cover updated for '{updated.name}'.\nRecipe ID: {updated.id}\n"
+            f"URL: {updated.url}\nCover: {updated.image}")
+
+
+@mcp.tool(annotations={**WRITE, "destructiveHint": True})
+async def set_custom_recipe_image(recipe_id: str, image_base64: str) -> str:
+    """Set only the photo of an existing recipe, preserving all other content.
+
+    Only call after user approval. Use real JPEG/PNG base64 from an original
+    generated photo or an authorized user-provided image, at most 10 MB.
+    """
+    return await _apply_recipe_cover(recipe_id, _cover_bytes(image_base64))
 
 
 @mcp.prompt

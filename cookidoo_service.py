@@ -33,6 +33,7 @@ from cookidoo_api.helpers import (
 from dotenv import load_dotenv
 
 from guided import to_instruction
+from recipe_images import upload_cover
 from schemas import CustomRecipe
 
 
@@ -353,10 +354,13 @@ class CookidooService:
         ]
         return recipe, list(steps)
 
-    async def create_custom_recipe(self, recipe: CustomRecipe) -> CookidooCustomRecipe:
-        """Create a brand new custom recipe on the user's account."""
+    async def create_custom_recipe(
+        self, recipe: CustomRecipe, *, cover: bytes | None = None
+    ) -> CookidooCustomRecipe:
+        """Create a new recipe, uploading the approved cover before creating the stub."""
         api = await self.client()
-        return await api.create_custom_recipe(
+        image = await upload_cover(api, cover) if cover is not None else None
+        created = await api.create_custom_recipe(
             CookidooCreateCustomRecipe(
                 name=recipe.name,
                 ingredients=recipe.ingredients,
@@ -368,8 +372,32 @@ class CookidooService:
                 total_time=recipe.total_time * 60,
                 tools=[self.settings.device],
                 hints=recipe.hints or [],
+                image=image,
             )
         )
+        if image and api._custom_recipe_image_for_payload(created.image) != image:
+            raise CookidooRequestException(
+                f"Recipe ID {created.id} created, but cover verification failed. "
+                "Do not create a duplicate; attach the cover to that recipe."
+            )
+        return created
+
+    async def set_custom_recipe_image(
+        self, recipe_id: str, cover: bytes
+    ) -> CookidooCustomRecipe:
+        """Attach only a cover; never reserialize ingredients or instructions."""
+        api = await self.client()
+        await api.get_custom_recipe(recipe_id)
+        image = await upload_cover(api, cover)
+        await api._patch_custom_recipe(
+            recipe_id, {"image": image, "isImageOwnedByUser": True}, "update recipe cover"
+        )
+        updated = await api.get_custom_recipe(recipe_id)
+        if api._custom_recipe_image_for_payload(updated.image) != image:
+            raise CookidooRequestException(
+                "Cover was sent, but verification failed; reload the recipe."
+            )
+        return updated
 
     async def update_custom_recipe(
         self, recipe_id: str, recipe: CustomRecipe

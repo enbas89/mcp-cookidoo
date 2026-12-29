@@ -1,3 +1,4 @@
+import base64
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -35,6 +36,7 @@ def service(monkeypatch):
         "get_custom_recipe",
         "create_custom_recipe",
         "update_custom_recipe",
+        "set_custom_recipe_image",
     ):
         monkeypatch.setattr(svc, name, AsyncMock())
     monkeypatch.setattr(server, "_cookidoo_service", svc)
@@ -60,6 +62,7 @@ async def test_all_tools_registered():
         "generate_recipe_structure",
         "upload_custom_recipe",
         "update_custom_recipe",
+        "set_custom_recipe_image",
     }
     assert prompts == {"create_thermomix_recipe"}
 
@@ -84,9 +87,14 @@ async def test_generate_recipe_structure_round_trips_to_upload(service):
     )
     assert json.loads(generated) == RECIPE
 
-    text = await call("upload_custom_recipe", recipe_json=generated)
+    with pytest.raises(ToolError, match="Generate a cover"):
+        await call("upload_custom_recipe", recipe_json=generated)
+    service.create_custom_recipe.assert_not_awaited()
+    text = await call(
+        "upload_custom_recipe", recipe_json=json.dumps({**RECIPE, "without_image": True})
+    )
     assert "01ABC" in text
-    service.create_custom_recipe.assert_awaited_once_with(CustomRecipe(**RECIPE))
+    service.create_custom_recipe.assert_awaited_once_with(CustomRecipe(**RECIPE), cover=None)
 
 
 async def test_generate_keeps_commas_and_accepts_lists(service):
@@ -300,3 +308,42 @@ def test_settings_from_env(monkeypatch):
     monkeypatch.delenv("COOKIDOO_PASSWORD")
     with pytest.raises(ValueError, match="Missing"):
         load_cookidoo_settings()
+
+
+# Minimal magic-byte fixture for validation tests; the signed upload is mocked.
+COVER = b"\xff\xd8\xffmock-jpeg\xff\xd9"
+COVER_B64 = base64.b64encode(COVER).decode()
+COVER_PATH = "prod/img/customer-recipe/test-photo.jpg"
+
+
+async def test_new_recipe_sends_cover(service):
+    service.create_custom_recipe.return_value = SimpleNamespace(
+        name="Cookies", id="01ABC", url="https://x/01ABC", image=COVER_PATH
+    )
+    text = await call(
+        "upload_custom_recipe",
+        recipe_json=json.dumps({**RECIPE, "cover_image_base64": COVER_B64}),
+    )
+    assert COVER_PATH in text
+    service.create_custom_recipe.assert_awaited_once_with(CustomRecipe(**RECIPE), cover=COVER)
+
+
+async def test_photo_only_update_preserves_recipe(service):
+    service.set_custom_recipe_image.return_value = SimpleNamespace(
+        name="Cookies", id="01ABC", url="https://x/01ABC", image=COVER_PATH
+    )
+    text = await call("set_custom_recipe_image", recipe_id="01ABC", image_base64=COVER_B64)
+    assert COVER_PATH in text
+    service.set_custom_recipe_image.assert_awaited_once_with("01ABC", COVER)
+    service.update_custom_recipe.assert_not_awaited()
+    service.set_custom_recipe_image.reset_mock()
+    await call("update_custom_recipe", recipe_id="01ABC",
+               recipe_json=json.dumps({"cover_image_base64": COVER_B64}))
+    service.set_custom_recipe_image.assert_awaited_once_with("01ABC", COVER)
+    service.update_custom_recipe.assert_not_awaited()
+
+
+async def test_invalid_photo_does_not_write(service):
+    with pytest.raises(ToolError, match="base64"):
+        await call("set_custom_recipe_image", recipe_id="01ABC", image_base64="https://bad")
+    service.set_custom_recipe_image.assert_not_awaited()

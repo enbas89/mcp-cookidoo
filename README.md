@@ -90,7 +90,8 @@ uv run fastmcp dev inspector fastmcp.json           # MCP Inspector
 | `list_custom_recipes` | List the custom recipes on your account |
 | `get_custom_recipe` | Get a custom recipe as editable JSON |
 | `generate_recipe_structure` | Validate a new recipe and return its JSON |
-| `upload_custom_recipe` | Create a custom recipe from that JSON |
+| `upload_custom_recipe` | Create a custom recipe from JSON with an approved cover |
+| `set_custom_recipe_image` | Add or replace only an existing recipe's cover |
 | `update_custom_recipe` | Replace an existing custom recipe with that JSON |
 
 ## Recipe steps
@@ -145,3 +146,8 @@ This project is built on top of [cookidoo-api](https://github.com/miaucl/cookido
 ## License
 
 MIT
+
+
+### Recipe covers
+
+Every new recipe requires an approved original or authorized photo by default. Generate or select the cover in the chat client and pass the actual JPEG/PNG base64 (max 10 MB) in `cover_image_base64` in the validated recipe JSON. Only use `without_image: true` if the user explicitly opts out. Existing recipes retain their photo during ordinary edits; use `set_custom_recipe_image` for photo-only updates. The server sends the image through Cookidoo's signed Cloudinary upload and checks the attached image reference. It does not retrieve images from caller-supplied URLs or generate images on the server.

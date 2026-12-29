@@ -66,12 +66,12 @@ Once you have all these elements, use the generate_recipe_structure tool with th
 
 Step 4: My Confirmation
 
-Show me the complete and validated JSON structure that the generate_recipe_structure tool returned.
+Show me the complete and validated recipe that the generate_recipe_structure tool returned, and a realistic original cover generated with the available image tool (or a user-supplied authorized photo).
 
 DO NOT PROCEED WITHOUT MY EXPLICIT APPROVAL. I will review the recipe and tell you if it's good to go.
 
 Step 5: Final Upload
 
-Once I have given the green light ("OK", "Go ahead", "Looks perfect", etc.), take the JSON output from the previous step and pass it to the upload_custom_recipe tool to publish the recipe to my account.
+Once I have given the green light ("OK", "Go ahead", "Looks perfect", etc.), add the actual generated JPEG/PNG base64 bytes in cover_image_base64 to the validated JSON from the previous step and pass it to upload_custom_recipe to publish the recipe with its cover. Only use without_image: true if I explicitly request no cover. Never invent image data.
 
 Show me the final success message with the created recipe ID and URL.

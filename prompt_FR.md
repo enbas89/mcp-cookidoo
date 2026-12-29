@@ -72,6 +72,6 @@ NE PAS CONTINUER SANS MON ACCORD EXPLICITE. J'examinerai la recette et te dirai 
 
 Étape 5 : Upload Final
 
-Une fois que j'ai donné mon feu vert ("OK", "Vas-y", "C'est parfait", etc.), prends la sortie JSON de l'étape précédente et passe-la à l'outil upload_custom_recipe pour publier la recette sur mon compte.
+Une fois que j'ai donné mon feu vert ("OK", "Vas-y", "C'est parfait", etc.), ajoute les véritables octets JPEG/PNG encodés en base64 dans cover_image_base64 à la sortie JSON validée, puis passe-la à upload_custom_recipe pour publier la recette avec sa photo. Le client génère une photo originale du plat et la présente avec la recette avant validation. N'utilise without_image: true que si je demande explicitement une recette sans photo. N'invente jamais de données d'image.
 
 Affiche-moi le message de succès final avec l'ID et l'URL de la recette créée.
