@@ -826,6 +826,19 @@ async def _tm7_public_discovery() -> str:
                         details["reason"]=str(underlying)[:180]
                     out[key]=details
                     break
+    # A network-unreachable error can arise from an unavailable IPv6 route.
+    # Retry only the public host using normal IPv4 transport and full TLS verification.
+    import socket
+    public_url = "https://recipepublic-device.prod.external.eu-tm-prod.vorwerk-digital.com/"
+    if out.get(public_url,{}).get("errno")==101:
+        try:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(family=socket.AF_INET),
+                    timeout=aiohttp.ClientTimeout(total=8),trust_env=False) as session:
+                async with session.get(public_url,allow_redirects=False) as response:
+                    out["public_cdn_ipv4"]={"status":response.status,"content_type":response.headers.get("Content-Type","")}
+        except Exception as exc:
+            underlying=getattr(exc,"os_error",None)
+            out["public_cdn_ipv4"]={"error":type(exc).__name__,"errno":getattr(underlying,"errno",None),"reason":str(underlying)[:180] if underlying is not None else None}
     # Inspect the explicitly advertised personalized-recipe contract with the normal account session.
     # Return structural metadata only, never raw account or credential data.
     try:
