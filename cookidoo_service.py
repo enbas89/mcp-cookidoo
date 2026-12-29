@@ -195,7 +195,7 @@ class CookidooSettings:
     password: str
     country: str = "fr"
     language: str = "fr-FR"
-    device: ThermomixMachineType = ThermomixMachineType.TM6
+    device: ThermomixMachineType = ThermomixMachineType.TM7
 
 
 def load_cookidoo_settings() -> CookidooSettings:
@@ -218,7 +218,7 @@ def load_cookidoo_settings() -> CookidooSettings:
             "COOKIDOO_PASSWORD in your environment or .env file"
         )
 
-    device = os.getenv("COOKIDOO_DEVICE", "TM6").upper()
+    device = os.getenv("COOKIDOO_DEVICE", "TM7").upper()
     try:
         machine = ThermomixMachineType(device)
     except ValueError:
@@ -404,6 +404,23 @@ class CookidooService:
             )
         return updated
 
+    async def set_custom_recipe_device(
+        self, recipe_id: str, device: str
+    ) -> CookidooCustomRecipe:
+        """Change only the recipe's compatible model; leave every other section intact."""
+        machine = ThermomixMachineType(device.upper())
+        api = await self.client()
+        await api.get_custom_recipe(recipe_id)
+        await api._patch_custom_recipe(
+            recipe_id, {"tools": [machine.value]}, "update recipe device"
+        )
+        updated = await api.get_custom_recipe(recipe_id)
+        if [getattr(tool, "value", tool) for tool in updated.tools] != [machine.value]:
+            raise CookidooRequestException(
+                "Device was sent, but verification failed; reload the recipe."
+            )
+        return updated
+
     async def update_custom_recipe(
         self, recipe_id: str, recipe: CustomRecipe
     ) -> CookidooCustomRecipe:
@@ -420,6 +437,7 @@ class CookidooService:
                 serving_size=recipe.servings,
                 active_time=recipe.prep_time * 60,
                 total_time=recipe.total_time * 60,
+                tools=[self.settings.device],
                 hints=recipe.hints or [],
             ),
         )

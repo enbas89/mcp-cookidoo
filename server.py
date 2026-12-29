@@ -47,7 +47,10 @@ mcp = FastMCP(
         "Tools for the Thermomix Cookidoo platform: search recipes, read them, and create "
         "or edit the user's own custom recipes. Always show a recipe to the user and get "
         "explicit approval before creating or updating it. For the Italian TM7 workflow, "
-        "write recipes in Italian; use one separate guided step per ingredient weighing or "
+        "use the configured device (TM7 by default) on new and updated recipes; "
+        "verify the saved model with get_custom_recipe. For a model-only correction use "
+        "update_custom_recipe with recipe_json containing only device, after explicit approval. "
+        "Write recipes in Italian; use one separate guided step per ingredient weighing or "
         "ingredient addition, and a separate guided step for every machine operation. "
         "Never combine ingredient weighing with a cooking preset in the same step by default. "
         "For a machine-only operation use text exactly {settings}, no verb or trailing "
@@ -255,7 +258,10 @@ async def get_custom_recipe(recipe_id: str) -> str:
     recipe = _custom_recipe_data(r, instructions)
     weights = stored_weight_targets(instructions)
     targets = "; ".join(f"step {step}: {amount:g} g" for step, amount in weights) or "none"
+    models = ", ".join(str(getattr(tool, "value", tool)) for tool in getattr(r, "tools", [])) or "none"
+    configured = _get_service().settings.device.value
     return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n"
+            f"Stored devices: {models}\nConfigured device: {configured}\n"
             f"Stored scale targets: {targets}\n\n"
             f"{json.dumps(recipe, indent=2, ensure_ascii=False)}")
 
@@ -420,11 +426,22 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
         recipe_id: The custom recipe ID returned by list_custom_recipes
         recipe_json: The full, validated recipe JSON without image bytes. For photo-only changes,
             use set_custom_recipe_image or JSON containing only cover_image_base64.
+            For a model-only change, use JSON containing only device (e.g. "TM7").
     """
     data = _recipe_object(recipe_json)
     # Also support a photo-only JSON object for clients caching the old MCP tool schema.
     if set(data) == {"cover_image_base64"}:
         return await _apply_recipe_cover(recipe_id, _cover_bytes(data["cover_image_base64"]))
+    if set(data) == {"device"}:
+        device = data["device"]
+        if not isinstance(device, str) or device.upper() not in ("TM5", "TM6", "TM7"):
+            raise ToolError("Invalid device: use TM5, TM6 or TM7.")
+        try:
+            updated = await _get_service().set_custom_recipe_device(recipe_id, device)
+        except Exception as e:
+            raise ToolError(f"Device update failed: {e}") from e
+        return (f"Device updated for '{updated.name}'.\nRecipe ID: {updated.id}\n"
+                f"URL: {updated.url}\nStored devices: {device.upper()}")
     recipe = _parse_recipe_json(recipe_json)
     try:
         updated = await _get_service().update_custom_recipe(recipe_id, recipe)

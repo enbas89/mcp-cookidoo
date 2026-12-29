@@ -27,7 +27,7 @@ cp .env.example .env   # then fill in your Cookidoo credentials
 | `COOKIDOO_PASSWORD` | — | Cookidoo account password (required) |
 | `COOKIDOO_COUNTRY` | `fr` | Cookidoo site country code (`fr`, `de`, `gb`, `es`, …) |
 | `COOKIDOO_LANGUAGE` | `fr-FR` | Site language |
-| `COOKIDOO_DEVICE` | `TM6` | Thermomix model set on created recipes (`TM5`, `TM6`, `TM7`) |
+| `COOKIDOO_DEVICE` | `TM7` | Thermomix model set on created and updated recipes (`TM5`, `TM6`, `TM7`) |
 
 ## Usage
 

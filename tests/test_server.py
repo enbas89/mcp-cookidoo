@@ -37,6 +37,7 @@ def service(monkeypatch):
         "create_custom_recipe",
         "update_custom_recipe",
         "set_custom_recipe_image",
+        "set_custom_recipe_device",
     ):
         monkeypatch.setattr(svc, name, AsyncMock())
     monkeypatch.setattr(server, "_cookidoo_service", svc)
@@ -301,6 +302,9 @@ def test_settings_from_env(monkeypatch):
     monkeypatch.setenv("COOKIDOO_PASSWORD", "x")
     monkeypatch.setenv("COOKIDOO_DEVICE", "tm7")
     assert load_cookidoo_settings().device.value == "TM7"
+    monkeypatch.delenv("COOKIDOO_DEVICE")
+    assert load_cookidoo_settings().device.value == "TM7"
+    assert CookidooSettings(email="a@b.c", password="x").device.value == "TM7"
 
     monkeypatch.setenv("COOKIDOO_DEVICE", "TM99")
     with pytest.raises(ValueError, match="COOKIDOO_DEVICE"):
@@ -368,3 +372,38 @@ async def test_scale_existing_recipe_is_read_only(service):
     assert draft["steps"][0]["text"] == "Mettere nel boccale 240 g di zucchina."
     service.create_custom_recipe.assert_not_awaited()
     service.update_custom_recipe.assert_not_awaited()
+
+
+async def test_device_only_update_does_not_replace_recipe(service):
+    service.set_custom_recipe_device.return_value = SimpleNamespace(
+        name="Soupe", id="01ABC", url="https://x/01ABC", tools=["TM7"]
+    )
+    result = await call("update_custom_recipe", recipe_id="01ABC", recipe_json='{"device":"TM7"}')
+    assert "Stored devices: TM7" in result
+    service.set_custom_recipe_device.assert_awaited_once_with("01ABC", "TM7")
+    service.update_custom_recipe.assert_not_awaited()
+    service.set_custom_recipe_image.assert_not_awaited()
+
+
+async def test_service_device_only_patch(monkeypatch):
+    updated = SimpleNamespace(tools=["TM7"])
+    api = SimpleNamespace(
+        get_custom_recipe=AsyncMock(side_effect=[SimpleNamespace(tools=["TM6"]), updated]),
+        _patch_custom_recipe=AsyncMock(),
+    )
+    svc = CookidooService(CookidooSettings(email="a@b.c", password="x"))
+    monkeypatch.setattr(svc, "client", AsyncMock(return_value=api))
+    assert await svc.set_custom_recipe_device("01ABC", "TM7") is updated
+    api._patch_custom_recipe.assert_awaited_once_with("01ABC", {"tools": ["TM7"]}, "update recipe device")
+    assert api.get_custom_recipe.await_count == 2
+
+
+async def test_create_and_update_use_configured_device(monkeypatch):
+    api = SimpleNamespace(create_custom_recipe=AsyncMock(), update_custom_recipe=AsyncMock())
+    svc = CookidooService(CookidooSettings(email="a@b.c", password="x"))
+    monkeypatch.setattr(svc, "client", AsyncMock(return_value=api))
+    recipe = CustomRecipe(**RECIPE)
+    await svc.create_custom_recipe(recipe)
+    await svc.update_custom_recipe("01ABC", recipe)
+    assert [t.value for t in api.create_custom_recipe.await_args.args[0].tools] == ["TM7"]
+    assert [t.value for t in api.update_custom_recipe.await_args.args[1].tools] == ["TM7"]
