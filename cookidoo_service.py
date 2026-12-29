@@ -20,6 +20,7 @@ from cookidoo_api import (
     ThermomixMachineType,
 )
 from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
+from cookidoo_api.exceptions import CookidooRequestException
 from cookidoo_api.helpers import (
     cookidoo_custom_recipe_from_json,
     cookidoo_search_result_from_json,
@@ -29,6 +30,49 @@ from dotenv import load_dotenv
 
 from guided import to_instruction
 from schemas import CustomRecipe
+
+
+# Cookidoo's editor now saves one recipe section per PATCH request. Keep
+# related fields together (times and image ownership), and save ingredients
+# before instructions so ingredient annotations can reference the saved list.
+# Compatibility with cookidoo-api 0.19.0; see upstream issue #300.
+_PATCH_SECTIONS = (
+    ("name",),
+    ("tools",),
+    ("yield",),
+    ("prepTime", "cookTime", "totalTime"),
+    ("ingredients",),
+    ("instructions",),
+    ("hints",),
+    ("image", "isImageOwnedByUser"),
+    ("workStatus",),
+    ("recipeMetadata",),
+)
+
+
+class SectionedCookidoo(Cookidoo):
+    """Send Cookidoo custom-recipe changes in independently accepted sections."""
+
+    async def _patch_custom_recipe(self, recipe_id, payload, operation):
+        known_keys = {key for section in _PATCH_SECTIONS for key in section}
+        if unknown_keys := set(payload) - known_keys:
+            raise ValueError(f"Unrecognized Cookidoo recipe fields: {sorted(unknown_keys)}")
+
+        for keys in _PATCH_SECTIONS:
+            section = {key: payload[key] for key in keys if key in payload}
+            if not section:
+                continue
+            try:
+                await super()._patch_custom_recipe(recipe_id, section, operation)
+            except CookidooRequestException as exc:
+                status = getattr(exc.__cause__, "status", None)
+                status_text = f" (HTTP {status})" if isinstance(status, int) else ""
+                fields = ", ".join(section)
+                # Do not log request/response bodies or authentication data.
+                raise CookidooRequestException(
+                    f"{operation.capitalize()} failed in section {fields}{status_text}. "
+                    "Earlier sections may have been saved; reload the recipe before retrying."
+                ) from exc
 
 
 @dataclass(frozen=True)
@@ -109,7 +153,7 @@ class CookidooService:
 
             self._session = ClientSession()
             try:
-                client = Cookidoo(
+                client = SectionedCookidoo(
                     session=self._session,
                     cfg=CookidooConfig(
                         email=self.settings.email,
