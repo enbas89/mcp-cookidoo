@@ -561,6 +561,71 @@ async def upload_custom_recipe(recipe_json: str) -> str:
             f"Cover: {getattr(created, 'image', None) or 'none'}\n{verification}")
 
 
+
+# Narrow experimental path for the user's designated recipe only.
+# Keep the original Cookidoo-native recipe content for byte-structure restoration.
+_WEIGHING_TEST_ID = "01MB1NJ341SD97AA7RCX91WF2D"
+_WEIGHING_TEST_BASELINE = json.loads("{\"ingredients\":[{\"type\":\"INGREDIENT\",\"text\":\"100 g di acqua\"},{\"type\":\"INGREDIENT\",\"text\":\"50 g di farina 00\"}],\"instructions\":[{\"type\":\"STEP\",\"text\":\"Pesare 100 g di acqua e 50 g di farina 00\",\"annotations\":[{\"type\":\"INGREDIENT\",\"position\":{\"offset\":7,\"length\":14},\"data\":{\"description\":{\"text\":\"100 g di acqua\",\"annotations\":[]}}},{\"type\":\"INGREDIENT\",\"position\":{\"offset\":24,\"length\":17},\"data\":{\"description\":{\"text\":\"50 g di farina 00\",\"annotations\":[]}}}],\"missedUsages\":[]},{\"type\":\"STEP\",\"text\":\"Mescolare 1 min/velocità 5\",\"annotations\":[{\"type\":\"TTS\",\"position\":{\"offset\":10,\"length\":16},\"data\":{\"speed\":\"5\",\"time\":60}}],\"missedUsages\":[]}]}")
+
+
+def _weighing_test_payload(variant: str) -> dict:
+    if variant == "restore":
+        return json.loads(json.dumps(_WEIGHING_TEST_BASELINE))
+    if variant != "compare-units":
+        raise ToolError("Invalid weighing test variant.")
+    entries = [("100 g di acqua", 100, "gram"), ("100 g di acqua", 100, "g")]
+    steps = []
+    for description, amount, unit in entries:
+        prefix = "Aggiungere "
+        qty = f"{amount} g"
+        steps.append({
+            "type": "STEP", "text": prefix + description + ".",
+            "annotations": [{
+                "type": "INGREDIENT", "position": {"offset": len(prefix), "length": len(description)},
+                "data": {"description": {"text": description, "annotations": [{
+                    "type": "VOLUME", "position": {"offset": 0, "length": len(qty)},
+                    "data": {"amount": amount, "unit": unit, "unitText": "g"}
+                }]}}
+            }], "missedUsages": []
+        })
+    return {"ingredients": [{"type": "INGREDIENT", "text": d} for d, _, _ in entries], "instructions": steps}
+
+
+async def _run_weighing_test(recipe_id: str, variant: str) -> str:
+    """Only the specifically approved scratch recipe can be modified. No cooking is started."""
+    if recipe_id != _WEIGHING_TEST_ID:
+        raise ToolError("Experimental weighing update is restricted to Prova.")
+    api = await _get_service().client()
+    await api._ensure_endpoints()
+    from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
+    url = api.api_endpoint / api._path("customer-recipes:recipe-details").format(
+        **api.localization.__dict__, id=recipe_id
+    )
+    async def read():
+        obj = await api._request_json("get", url, "read weighing test", headers={"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT})
+        content = obj.get("recipeContent", {})
+        if content.get("name") != "Prova" or content.get("tools") != ["TM7"]:
+            raise ToolError("Test recipe title or device changed; stop.")
+        return {key: content.get(key) for key in ("ingredients", "instructions")}
+    before = await read()
+    known = [_weighing_test_payload(v) for v in ("restore", "compare-units")]
+    if before not in known and not (variant == "restore" and all(
+        any(before[key] == k[key] for k in known) for key in ("ingredients", "instructions")
+    )):
+        raise ToolError("Prova has changed since the saved baseline; do not overwrite.")
+    wanted = _weighing_test_payload(variant)
+    if before != wanted:
+        try:
+            # Patch only these two content sections on the existing recipe.
+            await api._patch_custom_recipe(recipe_id, wanted, "weighing experiment")
+        except Exception as exc:
+            raise ToolError("Test write did not complete; reload Prova before any retry.") from exc
+    actual = await read()
+    if actual != wanted:
+        return "TEST READ-BACK DIFFERS; inspect diagnostic before testing physically.\n" + json.dumps(actual, ensure_ascii=False)
+    return "TEST DATA VERIFIED; physical auto-check not verified.\n" + json.dumps(actual, ensure_ascii=False)
+
+
 @mcp.tool(annotations={**WRITE, "destructiveHint": True, "idempotentHint": False})
 async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
     """
@@ -578,6 +643,8 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
             For a model-only change, use JSON containing only device (e.g. "TM7").
     """
     data = _recipe_object(recipe_json)
+    if set(data) == {"weighing_experiment"}:
+        return await _run_weighing_test(recipe_id, data["weighing_experiment"])
     # Also support a photo-only JSON object for clients caching the old MCP tool schema.
     if set(data) == {"cover_image_base64"}:
         return await _apply_recipe_cover(recipe_id, _cover_bytes(data["cover_image_base64"]))
