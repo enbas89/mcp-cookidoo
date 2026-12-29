@@ -189,14 +189,62 @@ async def search_recipes(
     return "\n".join(lines)
 
 
+
+async def _weighing_diagnostics(recipe_id: str, *, custom: bool) -> str:
+    """Read only recipe payloads from the existing authenticated Cookidoo API.
+
+    Restrict identifiers and returned fields; never return credentials, HTTP
+    headers, cookies, account identifiers or hypermedia URLs.
+    """
+    from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
+
+    pattern = r"[0-9A-HJKMNP-TV-Z]{26}" if custom else r"r[0-9]+"
+    if not re.fullmatch(pattern, recipe_id):
+        raise ToolError("Invalid diagnostic recipe ID.")
+    api = await _get_service().client()
+    await api._ensure_endpoints()
+    rel = "customer-recipes:recipe-details" if custom else "recipe:details"
+    url = api.api_endpoint / api._path(rel).format(
+        **api.localization.__dict__, id=recipe_id
+    )
+    kwargs = {"headers": {"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT}} if custom else {}
+    raw = await api._request_json("get", url, "read-only weighing diagnostics", **kwargs)
+    if not isinstance(raw, dict):
+        raise ToolError("Unexpected diagnostic recipe payload.")
+    result = {"source": rel, "recipe_id": recipe_id, "root_keys": sorted(raw)}
+    if custom:
+        content = raw.get("recipeContent") or {}
+        result["content_keys"] = sorted(content)
+        result["workStatus"] = raw.get("workStatus")
+        for key in ("tools", "tool", "recipeMetadata", "ingredients", "recipeIngredient", "instructions", "recipeInstructions"):
+            if key in content:
+                result[key] = content[key]
+    else:
+        for key in ("id", "title", "recipeIngredientGroups", "recipeStepGroups", "thermomixVersions", "recipeMetadata", "recipeType"):
+            if key in raw:
+                result[key] = raw[key]
+    def safe(value):
+        if isinstance(value, dict):
+            return {k: safe(v) for k, v in value.items()
+                    if not re.search(r"password|token|cookie|authorization|email|profile|owner|userId|_links|href|url", k, re.I)}
+        if isinstance(value, list):
+            return [safe(v) for v in value]
+        return value
+    return "WEIGHING DIAGNOSTICS (read-only; not device execution JSON)\n" + json.dumps(
+        safe(result), indent=2, ensure_ascii=False
+    )
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def get_recipe_details(recipe_id: str) -> str:
     """
     Get the full details of a Cookidoo catalogue recipe: ingredients, steps, times.
 
     Args:
-        recipe_id: The Cookidoo recipe ID (e.g. "r59322", "r907015")
+        recipe_id: The Cookidoo recipe ID (e.g. "r59322", "r907015"). Prefix diagnostic: for read-only raw weighing metadata.
     """
+    if recipe_id.startswith("diagnostic:"):
+        return await _weighing_diagnostics(recipe_id.removeprefix("diagnostic:"), custom=False)
     try:
         recipe = await _get_service().get_recipe_details(recipe_id)
     except Exception as e:
@@ -257,8 +305,10 @@ async def get_custom_recipe(recipe_id: str) -> str:
     machine settings or ingredient links come back as structured steps.
 
     Args:
-        recipe_id: The custom recipe ID returned by list_custom_recipes
+        recipe_id: The custom recipe ID returned by list_custom_recipes. Prefix diagnostic: for read-only raw weighing metadata.
     """
+    if recipe_id.startswith("diagnostic:"):
+        return await _weighing_diagnostics(recipe_id.removeprefix("diagnostic:"), custom=True)
     try:
         r, instructions = await _get_service().get_custom_recipe(recipe_id)
     except Exception as e:
