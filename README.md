@@ -151,3 +151,8 @@ MIT
 ### Recipe covers
 
 Every new recipe requires an approved original or authorized photo by default. Generate or select the cover in the chat client and pass the actual JPEG/PNG base64 (max 10 MB) in `cover_image_base64` in the validated recipe JSON. Only use `without_image: true` if the user explicitly opts out. Existing recipes retain their photo during ordinary edits; use `set_custom_recipe_image` for photo-only updates. The server sends the image through Cookidoo's signed Cloudinary upload and checks the attached image reference. It does not retrieve images from caller-supplied URLs or generate images on the server.
+
+
+### TM7 guided weighing
+
+Use an explicit amount in grams in both each ingredient-list entry and the linked phrase in its own weighing step. The server enriches matching, unambiguous amounts with nested `VOLUME` annotations (numeric gram targets). It does not infer weights from piece counts, volume units, ambiguous ranges or partial quantities. `get_custom_recipe` reports gram targets found in stored annotations, not amounts inferred from the text. Actual automatic check-off depends on the TM7 and its Auto Tick settings; verify on the device.

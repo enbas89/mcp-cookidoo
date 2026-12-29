@@ -19,6 +19,7 @@ from cookidoo_service import CookidooService, load_cookidoo_settings
 from guided import from_raw
 from recipe_images import decode_cover
 from schemas import CustomRecipe, Step
+from weighing import stored_weight_targets
 
 PROMPTS_DIR = Path(__file__).parent
 VERSION = tomllib.loads((PROMPTS_DIR / "pyproject.toml").read_text())["project"]["version"]
@@ -49,6 +50,9 @@ mcp = FastMCP(
         "ingredient addition, and a separate guided step for every machine operation. "
         "Never combine ingredient weighing with a cooking preset in the same step by default. "
         "Link the full visible ingredient quantity and name to its exact ingredient-list entry. "
+        "Write weighed ingredients as unambiguous quantities in grams (e.g. 124 g). "
+        "The server encodes matching numeric gram weights as nested scale targets. "
+        "After saving, read get_custom_recipe and verify the stored weight targets. "
         "For every new recipe, generate a realistic dish-specific original cover with the "
         "available image-generation tool (or use a user-supplied authorized photo). Show the "
         "recipe and cover to the user for approval; then upload both together. Pass the "
@@ -249,7 +253,10 @@ async def get_custom_recipe(recipe_id: str) -> str:
         "total_time": max(1, round(r.total_time / 60)),
         "hints": r.hints or None,
     }
-    return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n\n"
+    weights = stored_weight_targets(instructions)
+    targets = "; ".join(f"step {step}: {amount:g} g" for step, amount in weights) or "none"
+    return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n"
+            f"Stored scale targets: {targets}\n\n"
             f"{json.dumps(recipe, indent=2, ensure_ascii=False)}")
 
 

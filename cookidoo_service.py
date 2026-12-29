@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 from guided import to_instruction
 from recipe_images import upload_cover
 from schemas import CustomRecipe
+from weighing import add_weight_annotations
 
 
 # Cookidoo's editor now saves one recipe section per PATCH request. Keep
@@ -155,6 +156,10 @@ class SectionedCookidoo(Cookidoo):
             section = {key: payload[key] for key in keys if key in payload}
             if not section:
                 continue
+            if "instructions" in section:
+                # Preserve the SDK's outer offsets/settings, enriching only the
+                # explicitly linked gram amounts before writing the step section.
+                section["instructions"] = add_weight_annotations(section["instructions"])
             try:
                 try:
                     await super()._patch_custom_recipe(recipe_id, section, operation)
