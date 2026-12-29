@@ -67,7 +67,8 @@ mcp = FastMCP(
         "scale targets, linked ingredients, presets, portions and configured machine model. "
         "Do not report success unless the server confirms the verification. Never repeat a creation "
         "after an ID has been returned, even if verification fails. Physical TM7 operation is not "
-        "verified remotely; explain this limitation. If the required tools, model or credits are "
+        "verified remotely; explain this limitation. A stored scale target or activated scale "
+        "does not establish automatic ingredient check-off. Do not promise automatic check-off.  If the required tools, model or credits are "
         "unavailable, stop and tell the user rather than improvising an incomplete recipe. "
         "When the user requests different portions of an existing recipe, use "
         "scale_custom_recipe for a read-only proportional draft. Review warnings, "
@@ -781,14 +782,17 @@ async def _tm7_public_discovery() -> str:
     No credentials, device identity, signed URL guessing, redirects or protected content access.
     """
     import aiohttp
+    import ssl
     from urllib.parse import urlsplit
     hosts = {
         "it.tm7.production-eu.cookidoo.vorwerk-digital.com": ["/", "/.well-known/home"],
         "it.tm7.vorwerk-digital.com": ["/", "/.well-known/home"],
         "recipepublic-device.prod.external.eu-tm-prod.vorwerk-digital.com": ["/"],
+        "tm6-ra.production-eu.cookidoo.vorwerk-digital.com": ["/.well-known/est/cacerts"],
+        "it.tmmobile.vorwerk-digital.com": ["/.well-known/home"],
     }
     out = {}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), trust_env=False) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6), trust_env=False) as session:
         for host, paths in hosts.items():
             for path in paths:
                 key = "https://" + host + path
@@ -811,8 +815,51 @@ async def _tm7_public_discovery() -> str:
                         # Stop on access denial for a host, not another path.
                         if response.status in (401,403):break
                 except Exception as exc:
-                    out[key]={"error":type(exc).__name__}
+                    details={"error":type(exc).__name__}
+                    cert=getattr(exc,"certificate_error",None)
+                    if isinstance(cert,ssl.SSLCertVerificationError):
+                        details.update(verify_code=cert.verify_code,verify_message=cert.verify_message)
+                    underlying=getattr(exc,"os_error",None)
+                    if underlying is not None:
+                        details["os_error_type"]=type(underlying).__name__
+                        details["errno"]=getattr(underlying,"errno",None)
+                        details["reason"]=str(underlying)[:180]
+                    out[key]=details
                     break
+    # Inspect the explicitly advertised personalized-recipe contract with the normal account session.
+    # Return structural metadata only, never raw account or credential data.
+    try:
+        from cookidoo_api.const import MOBILE_HOME_PATH, HAL_ACCEPT
+        from yarl import URL
+        api = await _get_service().client()
+        base = URL("https://it.tmmobile.vorwerk-digital.com")
+        async def doc_get(url):
+            if url.scheme != "https" or url.host != base.host or url.user or url.password:
+                raise ValueError("unexpected discovery host")
+            return await api._request_json("get",url,"recipe schema discovery",headers={"ACCEPT":"application/json, application/hal+json"})
+        root = await doc_get(base / MOBILE_HOME_PATH)
+        home = await doc_get(base.join(URL(root["_links"]["tmde2:customer-recipes"]["href"])))
+        spec = await doc_get(base.join(URL(home["_links"]["specs"]["href"])))
+        result={"keys":sorted(spec) if isinstance(spec,dict) else [], "paths":[],"weighing_fields":[]}
+        if isinstance(spec,dict):
+            result["paths"]=[k for k in (spec.get("paths") or {}) if re.search(r"recipe|ingredient|annotation",k,re.I)][:50]
+            found=set()
+            def walk(obj,path="",depth=0):
+                if depth>20 or len(found)>=120:return
+                if isinstance(obj,dict):
+                    for k,v in obj.items():
+                        if k.lower() not in ("example","examples","default","description","security","securityschemes"):
+                            nextpath=path+"/"+str(k)
+                            if re.search(r"weigh|scale|annotation|ingredient|quantity|volume|amount|unit",str(k),re.I) and not re.search(r"token|password|secret|auth|credential|key",nextpath,re.I):
+                                found.add(nextpath[:250])
+                            walk(v,nextpath,depth+1)
+                elif isinstance(obj,list):
+                    for v in obj[:40]:walk(v,path,depth+1)
+            walk(spec)
+            result["weighing_fields"]=sorted(found)
+        out["created_recipe_specs"]=result
+    except Exception as exc:
+        out["created_recipe_specs"]={"error":type(exc).__name__,"status":getattr(exc.__cause__,"status",None)}
     return json.dumps(out,ensure_ascii=False,indent=2)
 
 
