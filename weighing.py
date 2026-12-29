@@ -119,7 +119,7 @@ def stored_weight_targets(instructions: list) -> list[tuple[int, int | float]]:
                 if not isinstance(volume, dict) or volume.get("type") != "VOLUME":
                     continue
                 fields = volume.get("data")
-                if not isinstance(fields, dict) or fields.get("unit") != "gram":
+                if not isinstance(fields, dict) or fields.get("unit") not in ("gram", "g"):
                     continue
                 amount = fields.get("amount")
                 if (type(amount) is int and amount > 0) or (
