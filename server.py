@@ -571,9 +571,9 @@ _WEIGHING_TEST_BASELINE = json.loads("{\"ingredients\":[{\"type\":\"INGREDIENT\"
 def _weighing_test_payload(variant: str) -> dict:
     if variant == "restore":
         return json.loads(json.dumps(_WEIGHING_TEST_BASELINE))
-    if variant != "compare-units":
+    if variant not in ("compare-units", "compare-catalog"):
         raise ToolError("Invalid weighing test variant.")
-    entries = [("100 g di acqua", 100, "gram"), ("100 g di acqua", 100, "g")]
+    entries = [("100 g di acqua", 100, "gram" if variant == "compare-units" else "g"), ("100 g di acqua", 100, "g")]
     steps = []
     for description, amount, unit in entries:
         prefix = "Aggiungere "
@@ -588,7 +588,21 @@ def _weighing_test_payload(variant: str) -> dict:
                 }]}}
             }], "missedUsages": []
         })
-    return {"ingredients": [{"type": "INGREDIENT", "text": d} for d, _, _ in entries], "instructions": steps}
+    ingredients = [{"type": "INGREDIENT", "text": d} for d, _, _ in entries]
+    if variant == "compare-catalog":
+        # These fields were read from the official bread recipe r459885.
+        # This is an experiment on a private recipe, not a change of origin or type.
+        ref = "com.vorwerk.ingredients.Ingredient-rpf-54"
+        catalog = {
+            "localId": ref, "ingredient_ref": ref,
+            "unit_ref": "11-unit-rdpf3", "quantity": {"value": 100},
+            "unitNotation": "g", "ingredientNotation": "di acqua",
+            "preparation": "", "optional": False,
+            "icon": "https://assets.tmecosys.com/image/upload/{transformation}/icons/ingredient_icons/54",
+        }
+        ingredients[1].update(catalog)
+        steps[1]["annotations"][0]["data"].update(catalog)
+    return {"ingredients": ingredients, "instructions": steps}
 
 
 async def _run_weighing_test(recipe_id: str, variant: str) -> str:
@@ -608,7 +622,7 @@ async def _run_weighing_test(recipe_id: str, variant: str) -> str:
             raise ToolError("Test recipe title or device changed; stop.")
         return {key: content.get(key) for key in ("ingredients", "instructions")}
     before = await read()
-    known = [_weighing_test_payload(v) for v in ("restore", "compare-units")]
+    known = [_weighing_test_payload(v) for v in ("restore", "compare-units", "compare-catalog")]
     if before not in known and not (variant == "restore" and all(
         any(before[key] == k[key] for k in known) for key in ("ingredients", "instructions")
     )):
