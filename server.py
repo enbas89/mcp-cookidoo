@@ -703,20 +703,21 @@ async def _official_execution_diagnostic(recipe_id: str) -> str:
                "thermomixVersions":raw.get("thermomixVersions"), "links":{k:display(v) for k,v in links(raw).items()},
                "step_keys":[sorted(s) for group in raw.get("recipeStepGroups",[]) for s in group.get("recipeSteps",[])][:2]}
             cluster = raw.get("variantCluster") or raw.get("cluster")
-            if isinstance(cluster, dict): cluster = cluster.get("id") or cluster.get("clusterId")
+            if isinstance(cluster, list): cluster = next((x for x in cluster if isinstance(x,dict) and x.get("uid")), None)
+            if isinstance(cluster, dict): cluster = cluster.get("uid") or cluster.get("id") or cluster.get("clusterId")
             if isinstance(cluster, str):
                 values["clusterId"] = cluster
                 for key in ("recipe-variants-v3","recipe-variants-v2","recipe-variants"):
                     if key not in doc: continue
                     try:
-                        variant_data = await get(url.join(URL(expand(doc[key],values))))
+                        variant_data = await get(url.join(URL(expand(doc[key],values))), "application/vnd.vorwerk.recipe.embedded.hal+json, application/hal+json, application/json")
                         def safe(v,depth=0):
                             if depth>5:return type(v).__name__
                             if isinstance(v,dict):return {k:safe(x,depth+1) for k,x in v.items() if not re.search(r"token|url|href|author|description|image|asset", k,re.I)}
                             if isinstance(v,list):return [safe(x,depth+1) for x in v[:8]]
                             return v
                         report["variants"][key] = safe(variant_data)
-                        break
+                        # Keep inspecting published versions; do not infer device execution access from metadata.
                     except Exception as exc: report["variants"][key] = error(exc)
         except Exception as exc: report["catalogue"] = error(exc)
     # Follow only explicitly advertised recipe-specific device/execution relations.
