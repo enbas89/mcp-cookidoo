@@ -243,6 +243,8 @@ async def get_recipe_details(recipe_id: str) -> str:
     Args:
         recipe_id: The Cookidoo recipe ID (e.g. "r59322", "r907015"). Prefix diagnostic: for read-only raw weighing metadata.
     """
+    if recipe_id.startswith("diagnostic:official:"):
+        return await _official_execution_diagnostic(recipe_id.removeprefix("diagnostic:official:"))
     if recipe_id == "diagnostic:mobile":
         return await _mobile_weighing_diagnostics()
     if recipe_id.startswith("diagnostic:device:"):
@@ -644,6 +646,100 @@ async def _run_weighing_test(recipe_id: str, variant: str) -> str:
     return "TEST DATA VERIFIED; physical auto-check not verified.\n" + json.dumps(actual, ensure_ascii=False)
 
 
+
+
+
+async def _official_execution_diagnostic(recipe_id: str) -> str:
+    """Discover first-party catalogue/official recipe links; read only."""
+    from cookidoo_api.const import MOBILE_HOME_PATH, HAL_ACCEPT
+    from yarl import URL
+    from urllib.parse import urlsplit
+    if not re.fullmatch(r"r[0-9]+", recipe_id):
+        raise ToolError("Invalid catalogue diagnostic ID")
+    api = await _get_service().client()
+    base = URL("https://it.tmmobile.vorwerk-digital.com")
+    def allowed(url):
+        return url.scheme == "https" and not url.user and not url.password and (
+            url.host == "cookidoo.it" or (url.host or "").endswith(".vorwerk-digital.com"))
+    def links(doc):
+        if not isinstance(doc, dict): return {}
+        return {k: v.get("href") if isinstance(v, dict) else v
+                for k,v in (doc.get("_links") or {}).items()
+                if isinstance(v, str) or isinstance(v, dict) and isinstance(v.get("href"), str)}
+    def display(href):
+        u = urlsplit(href)
+        return (u.netloc + u.path)[:350]
+    async def get(url, accept=HAL_ACCEPT):
+        if not allowed(url): raise ValueError("Not a first-party recipe endpoint")
+        return await api._request_json("get", url, "official execution diagnostic", headers={"ACCEPT": accept})
+    def error(exc):
+        return {"error": type(exc).__name__, "status": getattr(exc.__cause__, "status", None)}
+    def expand(target, values):
+        target = target.replace("{/lang}", "/{lang}")
+        target = re.sub(r"\{\?[^}]+\}", "", target)
+        return target.format(**values)
+    report = {"recipe": recipe_id, "services": {}, "catalogue": {}, "variants": {}, "execution_candidates": {}}
+    root = links(await get(base / MOBILE_HOME_PATH))
+    values = {"lang":"it-IT","language":"it-IT","locale":"it","country":"it","id":recipe_id,
+              "recipeId": recipe_id, "recipe_id": recipe_id, "device":"TM7","model":"TM7","tmVersion":"TM7"}
+    docs = {}
+    for rel in ("tmde2:recipe-details","tmde2:north-fork","tmde2:mg","tmde2:customer-recipes",
+                "tmde2:customer-devices","tmde2:foundation","tmde2:recipe-feed-v2"):
+        href = root.get(rel)
+        if not href or "{" in href: continue
+        try:
+            url = base.join(URL(href))
+            doc = links(await get(url))
+            docs[rel] = (url, doc)
+            report["services"][rel] = {k:display(v) for k,v in doc.items() if not re.search(r"token|auth|sign|key",k,re.I)}
+        except Exception as exc:
+            report["services"][rel] = error(exc)
+    if "tmde2:recipe-details" in docs:
+        url, doc = docs["tmde2:recipe-details"]
+        try:
+            target = url.join(URL(expand(doc["recipe:details"], values)))
+            raw = await get(target, "application/vnd.vorwerk.recipe.embedded.hal+json")
+            report["catalogue"] = {"keys": sorted(raw), "cluster":raw.get("cluster"), "variantCluster":raw.get("variantCluster"),
+               "thermomixVersions":raw.get("thermomixVersions"), "links":{k:display(v) for k,v in links(raw).items()},
+               "step_keys":[sorted(s) for group in raw.get("recipeStepGroups",[]) for s in group.get("recipeSteps",[])][:2]}
+            cluster = raw.get("variantCluster") or raw.get("cluster")
+            if isinstance(cluster, dict): cluster = cluster.get("id") or cluster.get("clusterId")
+            if isinstance(cluster, str):
+                values["clusterId"] = cluster
+                for key in ("recipe-variants-v3","recipe-variants-v2","recipe-variants"):
+                    if key not in doc: continue
+                    try:
+                        variant_data = await get(url.join(URL(expand(doc[key],values))))
+                        def safe(v,depth=0):
+                            if depth>5:return type(v).__name__
+                            if isinstance(v,dict):return {k:safe(x,depth+1) for k,x in v.items() if not re.search(r"token|url|href|author|description|image|asset", k,re.I)}
+                            if isinstance(v,list):return [safe(x,depth+1) for x in v[:8]]
+                            return v
+                        report["variants"][key] = safe(variant_data)
+                        break
+                    except Exception as exc: report["variants"][key] = error(exc)
+        except Exception as exc: report["catalogue"] = error(exc)
+    # Follow only explicitly advertised recipe-specific device/execution relations.
+    # Do not use the customer endpoint for official IDs or attempt device impersonation.
+    for rel,(url,doc) in docs.items():
+        if rel == "tmde2:customer-recipes": continue
+        for key,href in doc.items():
+            if key.startswith("fint:") or not re.search(r"recipe",key,re.I) or not re.search(r"device|execution|guided|prompt|manifest|download|bundle",key,re.I): continue
+            if not re.search(r"\{(?:id|recipeId|recipe_id)\}",href): continue
+            if re.search(r"report|submit|delete|update|create|edit|token|key|sign",key,re.I):continue
+            try:
+                entry=url.join(URL(expand(href,values)))
+                raw=await get(entry)
+                if isinstance(raw,dict):
+                    detail=raw.get("PromptDetails") or {}
+                    flow=raw.get("PromptFlow") or {}
+                    prompt_summary=[]
+                    for p in (detail.get("Prompts") or [])[:5]:
+                        prompt_summary.append({k:p[k] for k in ("Type","PreparationStepIndex","Annotations","Parameters") if k in p})
+                    report["execution_candidates"][key]={"endpoint":display(str(entry)),"keys":sorted(raw),"recipeType":raw.get("RecipeType"),"prompts":prompt_summary,"flowTypes":[p.get("Type") for p in (flow.get("Prompts") or [])[:10]]}
+                else: report["execution_candidates"][key]={"response_type":type(raw).__name__}
+            except Exception as exc:report["execution_candidates"][key]=error(exc)
+    return json.dumps(report,indent=2,ensure_ascii=False)
 
 
 async def _device_payload_diagnostic(recipe_id: str) -> str:
