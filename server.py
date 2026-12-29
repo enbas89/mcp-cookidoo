@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from cookidoo_service import CookidooService, load_cookidoo_settings
 from guided import from_raw
 from recipe_images import decode_cover
+from scaling import scale_recipe
 from schemas import CustomRecipe, Step
 from weighing import stored_weight_targets
 
@@ -56,6 +57,10 @@ mcp = FastMCP(
         "Write weighed ingredients as unambiguous quantities in grams (e.g. 124 g). "
         "The server encodes matching numeric gram weights as nested scale targets. "
         "After saving, read get_custom_recipe and verify the stored weight targets. "
+        "When the user requests different portions of an existing recipe, use "
+        "scale_custom_recipe for a read-only proportional draft. Review warnings, "
+        "machine/oven times and capacity, show the revised recipe and obtain explicit "
+        "approval before saving. Keep the original portion count unless asked to overwrite. "
         "For every new recipe, generate a realistic dish-specific original cover with the "
         "available image-generation tool (or use a user-supplied authorized photo). Show the "
         "recipe and cover to the user for approval; then upload both together. Pass the "
@@ -247,7 +252,16 @@ async def get_custom_recipe(recipe_id: str) -> str:
     except Exception as e:
         raise ToolError(f"Failed to get custom recipe: {e}") from e
 
-    recipe = {
+    recipe = _custom_recipe_data(r, instructions)
+    weights = stored_weight_targets(instructions)
+    targets = "; ".join(f"step {step}: {amount:g} g" for step, amount in weights) or "none"
+    return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n"
+            f"Stored scale targets: {targets}\n\n"
+            f"{json.dumps(recipe, indent=2, ensure_ascii=False)}")
+
+
+def _custom_recipe_data(r, instructions: list) -> dict:
+    return {
         "name": r.name,
         "ingredients": r.ingredients,
         "steps": [s if isinstance(s, str) else s.model_dump() for s in map(from_raw, instructions)],
@@ -256,11 +270,39 @@ async def get_custom_recipe(recipe_id: str) -> str:
         "total_time": max(1, round(r.total_time / 60)),
         "hints": r.hints or None,
     }
-    weights = stored_weight_targets(instructions)
-    targets = "; ".join(f"step {step}: {amount:g} g" for step, amount in weights) or "none"
-    return (f"URL: {r.url}\nCover: {getattr(r, 'image', None) or 'none'}\n"
-            f"Stored scale targets: {targets}\n\n"
-            f"{json.dumps(recipe, indent=2, ensure_ascii=False)}")
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def scale_custom_recipe(recipe_id: str, servings: int) -> str:
+    """
+    Prepare a proportional draft of an existing custom recipe for a different number
+    of portions. Reread the source recipe; scale explicit ingredient amounts and
+    their linked step text, without writing or creating any recipe.
+
+    Review all warnings, cooking times, oven dish size and capacity, then show
+    the draft to the user. Get explicit approval before upload or update.
+    By default do not overwrite the original; follow the user's decision.
+
+    Args:
+        recipe_id: The custom recipe ID returned by list_custom_recipes
+        servings: Desired number of portions, an integer from 1 to 20
+    """
+    if not 1 <= servings <= 20:
+        raise ToolError("Il numero di porzioni deve essere da 1 a 20.")
+    try:
+        service = _get_service()
+        r, instructions = await service.get_custom_recipe(recipe_id)
+        source = CustomRecipe.model_validate(_custom_recipe_data(r, instructions))
+        sep = "," if service.settings.language.split("-")[0] in ("it", "fr") else "."
+        draft, warnings = scale_recipe(source, servings, sep)
+    except Exception as e:
+        raise ToolError(f"Impossibile adattare le porzioni: {e}") from e
+    notes = "\n".join(f"- {warning}" for warning in warnings) or "- Nessuna variazione."
+    return (
+        f"Bozza non inviata | ID: {recipe_id} | {source.servings} → {servings} porzioni\n"
+        f"URL: {r.url}\nAvvertenze:\n{notes}\n\n"
+        f"{draft.model_dump_json(indent=2)}"
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)

@@ -92,6 +92,7 @@ uv run fastmcp dev inspector fastmcp.json           # MCP Inspector
 | `generate_recipe_structure` | Validate a new recipe and return its JSON |
 | `upload_custom_recipe` | Create a custom recipe from JSON with an approved cover |
 | `set_custom_recipe_image` | Add or replace only an existing recipe's cover |
+| `scale_custom_recipe` | Read-only proportional draft for a new number of portions |
 | `update_custom_recipe` | Replace an existing custom recipe with that JSON |
 
 ## Recipe steps
@@ -161,3 +162,8 @@ Use an explicit amount in grams in both each ingredient-list entry and the linke
 ### TM7 machine-operation cards
 
 For an Italian TM7 machine-only step, use `text: "{settings}"` with exactly one preset and no ingredient links. The encoder normalizes only simple generic verbs and terminal punctuation in such a step, so the machine annotation covers the entire text. This matches the dedicated action-card shape reported by other TM7 integrations, not a prose checklist with an embedded action. Keep substantive instructions intact and put them in a separate step before the operation. Completion and automatic advancement still need on-device verification.
+
+
+### Portion scaling for created recipes
+
+Cookidoo's native serving selector does not apply to created recipes. `scale_custom_recipe` reads a saved recipe and prepares a draft for 1–20 portions, recalculating explicit leading quantities, linked ingredient text and serving metadata. Quantities that cannot be parsed reliably are flagged for manual review. Machine and oven settings, times, accessories and cookware are not automatically changed. Review the warnings and get approval before saving the adapted version. No recipe is created or overwritten by the scaling tool itself.

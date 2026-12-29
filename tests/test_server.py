@@ -63,6 +63,7 @@ async def test_all_tools_registered():
         "upload_custom_recipe",
         "update_custom_recipe",
         "set_custom_recipe_image",
+        "scale_custom_recipe",
     }
     assert prompts == {"create_thermomix_recipe"}
 
@@ -347,3 +348,23 @@ async def test_invalid_photo_does_not_write(service):
     with pytest.raises(ToolError, match="base64"):
         await call("set_custom_recipe_image", recipe_id="01ABC", image_base64="https://bad")
     service.set_custom_recipe_image.assert_not_awaited()
+
+
+
+async def test_scale_existing_recipe_is_read_only(service):
+    ingredient = "120 g di zucchina"
+    original_step = Step(
+        text="Mettere nel boccale 120 g di zucchina.",
+        ingredients=[{"text": ingredient, "ingredient": ingredient}],
+    )
+    recipe, raw = custom_recipe([original_step, "Servire."], [ingredient, "2 uova"])
+    recipe.serving_size = 2
+    service.get_custom_recipe.return_value = (recipe, raw)
+    text = await call("scale_custom_recipe", recipe_id="01ABC", servings=4)
+    draft = json.loads(text.split("\n\n", 1)[1])
+    assert draft["servings"] == 4
+    assert draft["ingredients"] == ["240 g di zucchina", "4 uova"]
+    assert draft["steps"][0]["ingredients"][0]["ingredient"] == "240 g di zucchina"
+    assert draft["steps"][0]["text"] == "Mettere nel boccale 240 g di zucchina."
+    service.create_custom_recipe.assert_not_awaited()
+    service.update_custom_recipe.assert_not_awaited()
