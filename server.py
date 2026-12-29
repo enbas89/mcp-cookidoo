@@ -689,21 +689,21 @@ async def _mobile_weighing_diagnostics() -> str:
                 sub = links(await get(url))
                 summary["services"][rel + "@" + base.host] = {k: display(h) for k,h in sub.items()}
                 for key, target in sub.items():
-                    if key not in ("recipe:details", "customer-recipes:recipe-details"):
+                    if key not in ("recipe:details", "customer-recipes:recipe-details", "customer-recipes:device-recipe-details"):
                         continue
                     custom = key.startswith("customer")
                     rid = _WEIGHING_TEST_ID if custom else "r54733"
-                    vals = {"language": "it-IT", "locale": "it", "id": rid, "recipeId": rid, "recipe_id": rid, "country": "it"}
+                    vals = {"language": "it-IT", "lang": "it-IT", "locale": "it", "id": rid, "recipeId": rid, "recipe_id": rid, "country": "it"}
                     try:
-                        path = target.format(**vals)
+                        path = target.replace("{/lang}", "/{lang}").format(**vals)
                         if "{" in path:
                             continue
                         entry = url.join(URL(path))
                         if not allowed(entry):
                             continue
-                        data = await get(entry, {"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT} if custom else {"ACCEPT": "application/vnd.vorwerk.recipe.embedded.hal+json"})
+                        data = await get(entry, {"ACCEPT": HAL_ACCEPT} if key == "customer-recipes:device-recipe-details" else ({"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT} if custom else {"ACCEPT": "application/vnd.vorwerk.recipe.embedded.hal+json"}))
                         content = data.get("recipeContent", data)
-                        sample = {k: content[k] for k in ("recipeMetadata", "ingredients", "instructions", "recipeIngredientGroups", "recipeStepGroups") if k in content}
+                        sample = content if key == "customer-recipes:device-recipe-details" else {k: content[k] for k in ("recipeMetadata", "ingredients", "instructions", "recipeIngredientGroups", "recipeStepGroups") if k in content}
                         # Return schema/annotation names, not account values or complete recipes.
                         def shape(obj, depth=0):
                             if depth > 7: return type(obj).__name__
