@@ -243,6 +243,8 @@ async def get_recipe_details(recipe_id: str) -> str:
     Args:
         recipe_id: The Cookidoo recipe ID (e.g. "r59322", "r907015"). Prefix diagnostic: for read-only raw weighing metadata.
     """
+    if recipe_id == "diagnostic:mobile":
+        return await _mobile_weighing_diagnostics()
     if recipe_id.startswith("diagnostic:"):
         return await _weighing_diagnostics(recipe_id.removeprefix("diagnostic:"), custom=False)
     try:
@@ -640,6 +642,130 @@ async def _run_weighing_test(recipe_id: str, variant: str) -> str:
     return "TEST DATA VERIFIED; physical auto-check not verified.\n" + json.dumps(actual, ensure_ascii=False)
 
 
+
+async def _mobile_weighing_diagnostics() -> str:
+    """Discover first-party mobile recipe endpoints using only GET requests."""
+    from cookidoo_api.const import MOBILE_HOME_PATH, HAL_ACCEPT, CUSTOM_RECIPES_PATH_ACCEPT
+    from yarl import URL
+    api = await _get_service().client()
+    gateway = URL("https://it.tmmobile.vorwerk-digital.com")
+    headers = {"ACCEPT": HAL_ACCEPT}
+    def allowed(url):
+        return url.scheme == "https" and not url.user and not url.password and (
+            url.host == "cookidoo.it" or (url.host or "").endswith(".vorwerk-digital.com")
+        )
+    def links(doc):
+        return {k: v.get("href") if isinstance(v, dict) else v
+                for k, v in (doc.get("_links") or {}).items()
+                if isinstance(v, str) or isinstance(v, dict) and isinstance(v.get("href"), str)}
+    def display(href):
+        from urllib.parse import urlsplit
+        u = urlsplit(href)
+        return (u.netloc + u.path)[:300]
+    async def get(url, accept=headers):
+        if not allowed(url):
+            raise ValueError("Non-first-party diagnostic endpoint")
+        return await api._request_json("get", url, "mobile recipe diagnostic", headers=accept)
+    summary = {"configured_host": api.api_endpoint.host, "roots": {}, "services": {}, "details": {}}
+    visited = set()
+    for base in (api.api_endpoint, gateway):
+        try:
+            doc = await get(base / MOBILE_HOME_PATH)
+            root = links(doc)
+            summary["roots"][base.host] = {k: display(h) for k,h in root.items()}
+        except Exception as exc:
+            summary["roots"][base.host] = {"error": type(exc).__name__, "status": getattr(exc.__cause__, "status", None)}
+            continue
+        for rel, href in root.items():
+            if not re.search(r"recipe|search", rel, re.I) or "{" in href or rel in ("self",):
+                continue
+            url = base.join(URL(href))
+            if not allowed(url) or str(url) in visited:
+                continue
+            visited.add(str(url))
+            if len(visited) > 8:
+                break
+            try:
+                sub = links(await get(url))
+                summary["services"][rel + "@" + base.host] = {k: display(h) for k,h in sub.items()}
+                for key, target in sub.items():
+                    if key not in ("recipe:details", "customer-recipes:recipe-details"):
+                        continue
+                    custom = key.startswith("customer")
+                    rid = _WEIGHING_TEST_ID if custom else "r54733"
+                    vals = {"language": "it-IT", "locale": "it", "id": rid, "recipeId": rid, "recipe_id": rid, "country": "it"}
+                    try:
+                        path = target.format(**vals)
+                        if "{" in path:
+                            continue
+                        entry = url.join(URL(path))
+                        if not allowed(entry):
+                            continue
+                        data = await get(entry, {"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT} if custom else {"ACCEPT": "application/vnd.vorwerk.recipe.embedded.hal+json"})
+                        content = data.get("recipeContent", data)
+                        sample = {k: content[k] for k in ("recipeMetadata", "ingredients", "instructions", "recipeIngredientGroups", "recipeStepGroups") if k in content}
+                        # Return schema/annotation names, not account values or complete recipes.
+                        def shape(obj, depth=0):
+                            if depth > 7: return type(obj).__name__
+                            if isinstance(obj, dict): return {k: shape(v, depth+1) for k,v in obj.items() if not re.search(r"token|password|email|author|href|url",k,re.I)}
+                            if isinstance(obj, list): return [shape(v, depth+1) for v in obj[:2]]
+                            return type(obj).__name__
+                        summary["details"][key + "@" + base.host] = {"endpoint": display(path), "keys": sorted(content), "shape": shape(sample)}
+                    except Exception as exc:
+                        summary["details"][key + "@" + base.host] = {"error": type(exc).__name__, "status": getattr(exc.__cause__, "status", None)}
+            except Exception as exc:
+                summary["services"][rel + "@" + base.host] = {"error": type(exc).__name__, "status": getattr(exc.__cause__, "status", None)}
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+async def _test_annotations_flag(recipe_id: str) -> str:
+    """Test one documented metadata field on Prova; never rewrite recipe content."""
+    if recipe_id != _WEIGHING_TEST_ID:
+        raise ToolError("Experimental metadata update is restricted to Prova.")
+    from cookidoo_api.const import CUSTOM_RECIPES_PATH_ACCEPT
+    api = await _get_service().client()
+    await api._ensure_endpoints()
+    url = api.api_endpoint / api._path("customer-recipes:recipe-details").format(
+        **api.localization.__dict__, id=recipe_id
+    )
+    async def read():
+        obj = await api._request_json("get", url, "read annotation flag", headers={"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT})
+        content = obj.get("recipeContent", {})
+        if content.get("name") != "Prova" or content.get("tools") != ["TM7"]:
+            raise ToolError("Test recipe title or device changed; stop.")
+        return {"content": {k: content.get(k) for k in ("ingredients", "instructions", "tools", "name", "yield")},
+                "root_metadata": obj.get("recipeMetadata"), "content_metadata": content.get("recipeMetadata")}
+    before = await read()
+    expected = _weighing_test_payload("compare-units")
+    expected["instructions"][0]["annotations"][0]["data"]["description"]["annotations"][0]["data"]["unit"] = "g"
+    if any(before["content"][k] != expected[k] for k in ("ingredients", "instructions")):
+        raise ToolError("Prova changed since the approved experiment; stop.")
+    result = {"before": {k: before[k] for k in ("root_metadata", "content_metadata")}}
+    try:
+        await api._patch_custom_recipe(recipe_id, {"recipeMetadata": {"requiresAnnotationsCheck": True}}, "metadata experiment")
+        result["patch_accepted"] = True
+    except Exception as exc:
+        result["patch_accepted"] = False
+        result["error"] = type(exc).__name__
+    after = await read()
+    result["after"] = {k: after[k] for k in ("root_metadata", "content_metadata")}
+    result["content_unchanged"] = before["content"] == after["content"]
+    # If the flag isn't observable, do not claim it was retained. Reset the
+    # documented default (false) to avoid leaving an unobservable experiment on.
+    if result["patch_accepted"] and not any(isinstance(v, dict) and v.get("requiresAnnotationsCheck") is True
+                                      for v in result["after"].values()):
+        try:
+            await api._patch_custom_recipe(recipe_id, {"recipeMetadata": {"requiresAnnotationsCheck": False}}, "reset metadata experiment")
+            reset = await read()
+            result["reset_accepted"] = True
+            result["reset_metadata"] = {k: reset[k] for k in ("root_metadata", "content_metadata")}
+            result["content_unchanged"] = result["content_unchanged"] and before["content"] == reset["content"]
+        except Exception as exc:
+            result["reset_accepted"] = False
+            result["reset_error"] = type(exc).__name__
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 @mcp.tool(annotations={**WRITE, "destructiveHint": True, "idempotentHint": False})
 async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
     """
@@ -657,6 +783,8 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
             For a model-only change, use JSON containing only device (e.g. "TM7").
     """
     data = _recipe_object(recipe_json)
+    if data == {"weighing_experiment": "annotations-flag"}:
+        return await _test_annotations_flag(recipe_id)
     if set(data) == {"weighing_experiment"}:
         return await _run_weighing_test(recipe_id, data["weighing_experiment"])
     # Also support a photo-only JSON object for clients caching the old MCP tool schema.
