@@ -722,6 +722,35 @@ async def _official_execution_diagnostic(recipe_id: str) -> str:
                         # Keep inspecting published versions; do not infer device execution access from metadata.
                     except Exception as exc: report["variants"][key] = error(exc)
         except Exception as exc: report["catalogue"] = error(exc)
+    # Read the advertised official-device sync indexes, with the regular account session.
+    # No device identifiers, authentication changes or mutations.
+    report["sync_indexes"] = {}
+    if "tmde2:ownership" in docs:
+        url, doc = docs["tmde2:ownership"]
+        for key in ("recipe-sync:device-offline-recipes", "recipe-sync:device-account-recipes"):
+            if key not in doc: continue
+            try:
+                entry = url.join(URL(expand(doc[key], values)))
+                raw = await get(entry, "application/hal+json, application/json")
+                def schema(obj, depth=0):
+                    if depth>4:return type(obj).__name__
+                    if isinstance(obj,dict):return {k:schema(v,depth+1) for k,v in obj.items() if not re.search(r"token|password|email|secret|signature|key",k,re.I)}
+                    if isinstance(obj,list):return [schema(x,depth+1) for x in obj[:1]]
+                    return type(obj).__name__
+                found=[]
+                def scan(obj, depth=0):
+                    if depth>12 or len(found)>=5: return
+                    if isinstance(obj,dict):
+                        if any(v==recipe_id for v in obj.values() if isinstance(v,str)):
+                            found.append({k:v for k,v in obj.items() if k in ("id","recipeId","recipe_id","type","version","locale","languageTag","recipeType")})
+                        for v in obj.values():scan(v,depth+1)
+                    elif isinstance(obj,list):
+                        for v in obj:scan(v,depth+1)
+                scan(raw)
+                report["sync_indexes"][key]={"endpoint":display(str(entry)), "shape":schema(raw), "official_recipe_matches":found,
+                    "count":len(raw) if isinstance(raw,(list,dict)) else None,
+                    "links":{k:display(v) for k,v in links(raw).items() if not re.search(r"token|auth|sign|key",k,re.I)}}
+            except Exception as exc:report["sync_indexes"][key]=error(exc)
     # Follow only explicitly advertised recipe-specific device/execution relations.
     # Do not use the customer endpoint for official IDs or attempt device impersonation.
     for rel,(url,doc) in docs.items():
