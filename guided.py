@@ -32,6 +32,24 @@ from schemas import (
 )
 
 _WORDS = {
+    "it": {
+        "speed": "velocità",
+        "soft": "velocità cucchiaio",
+        "reverse": "antiorario",
+        "dough": "Spiga",
+        "browning": "Alta Temperatura",
+        "gentle": "delicata",
+        "intense": "intensa",
+        "steaming": "Cottura a vapore",
+        "varoma": "Varoma",
+        "simmering_basket": "cestello",
+        "varoma_and_simmering_basket": "Varoma e cestello",
+        "turbo": "Turbo",
+        "pulses": "volte",
+        "rice_cooker": "Cuoci Riso",
+        "warm_up": "Riscaldare",
+        "blend": "Frullare",
+    },
     "fr": {
         "speed": "vitesse",
         "soft": "vitesse mijotage",

@@ -283,3 +283,27 @@ def test_step_checks():
             ingredients=["a"],
             steps=[step("Ajouter le sel.", ingredients=[{"text": "le sel", "ingredient": "sel"}])],
         )
+
+
+def test_render_italian_tm7_manual_settings():
+    first = step("{settings}", {
+        "time": 300, "temperature": "120", "speed": "soft", "reverse": True
+    }).settings[0]
+    second = step("{settings}", {
+        "time": 10, "speed": "3", "reverse": True
+    }).settings[0]
+    assert render(first, "it-IT") == "5 min/120°C/antiorario/velocità cucchiaio"
+    assert render(second, "it-IT") == "10 sec/antiorario/velocità 3"
+
+
+def test_italian_render_preserves_wire_settings():
+    instruction = to_instruction(step("Cuocere {settings}.", {
+        "time": 300, "temperature": "120", "speed": "soft", "reverse": True
+    }), "it-IT")
+    payload = wire(instruction)
+    assert payload["text"] == "Cuocere 5 min/120°C/antiorario/velocità cucchiaio."
+    data = payload["annotations"][0]["data"]
+    assert data["time"] == 300
+    assert data["temperature"] == {"value": "120", "unit": "C"}
+    assert data["speed"] == "soft"
+    assert data["direction"] == "CCW"

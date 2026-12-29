@@ -43,7 +43,11 @@ mcp = FastMCP(
     instructions=(
         "Tools for the Thermomix Cookidoo platform: search recipes, read them, and create "
         "or edit the user's own custom recipes. Always show a recipe to the user and get "
-        "explicit approval before creating or updating it."
+        "explicit approval before creating or updating it. For the Italian TM7 workflow, "
+        "write recipes in Italian; use one separate guided step per ingredient weighing or "
+        "ingredient addition, and a separate guided step for every machine operation. "
+        "Never combine ingredient weighing with a cooking preset in the same step by default. "
+        "Link the full visible ingredient quantity and name to its exact ingredient-list entry."
     ),
     lifespan=lifespan,
 )
@@ -265,10 +269,14 @@ async def generate_recipe_structure(
             the text and presets it on the Thermomix. A setting's "mode" picks its fields
             (allowed values are in the schema): "manual" (default: time, temperature, speed,
             reverse), "dough", "browning", "steaming", "turbo", "rice_cooker", "warm_up",
-            "blend". "ingredients" links words of the text to an ingredient line. Example:
-            {"text": "Add the onion and sauté {settings}.", "settings": [{"time": 180,
-            "temperature": "120", "speed": "1"}], "ingredients": [{"text": "the onion",
-            "ingredient": "1 onion"}]}
+            "blend". "ingredients" links words of the text to an ingredient line.
+            For Italian TM7 recipes, create separate steps by default: one linked ingredient
+            per weighing or addition, and one machine setting per cooking step. Include the
+            requested quantity in each ingredient's highlighted text. Example, two steps:
+            {"text": "Mettere nel boccale 100 g di cipolla.", "ingredients": [
+            {"text": "100 g di cipolla", "ingredient": "100 g di cipolla"}]} and
+            {"text": "Cuocere {settings}.", "settings": [{"time": 180,
+            "temperature": "120", "speed": "1"}]}
         servings: Number of servings (default: 4, range: 1-20)
         prep_time: Active preparation time in minutes (default: 30)
         total_time: Total time in minutes, at least prep_time (default: 60)
