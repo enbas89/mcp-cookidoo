@@ -684,7 +684,9 @@ async def _official_execution_diagnostic(recipe_id: str) -> str:
               "recipeId": recipe_id, "recipe_id": recipe_id, "device":"TM7","model":"TM7","tmVersion":"TM7"}
     docs = {}
     for rel in ("tmde2:recipe-details","tmde2:north-fork","tmde2:mg","tmde2:customer-recipes",
-                "tmde2:customer-devices","tmde2:foundation","tmde2:recipe-feed-v2"):
+                "tmde2:customer-devices","tmde2:foundation","tmde2:recipe-feed-v2",
+                "tmde2:recipe-orchestrator","tmde2:rmi-config","tmde2:organize",
+                "tmde2:collections","tmde2:collection-feed-v2","tmde2:ownership"):
         href = root.get(rel)
         if not href or "{" in href: continue
         try:
