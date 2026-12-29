@@ -245,6 +245,8 @@ async def get_recipe_details(recipe_id: str) -> str:
     """
     if recipe_id == "diagnostic:mobile":
         return await _mobile_weighing_diagnostics()
+    if recipe_id.startswith("diagnostic:device:"):
+        return await _device_payload_diagnostic(recipe_id.removeprefix("diagnostic:device:"))
     if recipe_id.startswith("diagnostic:"):
         return await _weighing_diagnostics(recipe_id.removeprefix("diagnostic:"), custom=False)
     try:
@@ -641,6 +643,25 @@ async def _run_weighing_test(recipe_id: str, variant: str) -> str:
         return "TEST READ-BACK DIFFERS; inspect diagnostic before testing physically.\n" + json.dumps(actual, ensure_ascii=False)
     return "TEST DATA VERIFIED; physical auto-check not verified.\n" + json.dumps(actual, ensure_ascii=False)
 
+
+
+
+async def _device_payload_diagnostic(recipe_id: str) -> str:
+    """GET only an existing private recipe's device representation."""
+    from cookidoo_api.const import HAL_ACCEPT
+    from yarl import URL
+    if not re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", recipe_id):
+        raise ToolError("Invalid device diagnostic recipe ID")
+    api = await _get_service().client()
+    # Endpoint explicitly advertised by the authenticated mobile discovery document.
+    url = URL("https://it.tmmobile.vorwerk-digital.com") / "created-recipes" / "it-IT" / "device" / "recipes" / recipe_id
+    raw = await api._request_json("get", url, "read-only device recipe representation", headers={"ACCEPT": HAL_ACCEPT})
+    if not isinstance(raw, dict):
+        raise ToolError("Unexpected device recipe representation")
+    details = raw.get("Details") or {}
+    result = {k: raw.get(k) for k in ("SchemaVersion", "Id", "Name", "RecipeType", "TMVersions", "Intents", "PromptFlow", "PromptDetails")}
+    result["Details"] = {k: details.get(k) for k in ("SchemaVersion", "IngredientGroups", "PreparationGroups", "RecipeInfo")}
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 async def _mobile_weighing_diagnostics() -> str:
