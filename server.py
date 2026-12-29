@@ -20,7 +20,7 @@ from guided import from_raw
 from recipe_images import decode_cover
 from scaling import scale_recipe
 from schemas import CustomRecipe, Step
-from weighing import stored_weight_targets
+from weighing import _grams, stored_weight_targets
 
 PROMPTS_DIR = Path(__file__).parent
 VERSION = tomllib.loads((PROMPTS_DIR / "pyproject.toml").read_text())["project"]["version"]
@@ -59,7 +59,16 @@ mcp = FastMCP(
         "Link the full visible ingredient quantity and name to its exact ingredient-list entry. "
         "Write weighed ingredients as unambiguous quantities in grams (e.g. 124 g). "
         "The server encodes matching numeric gram weights as nested scale targets. "
-        "After saving, read get_custom_recipe and verify the stored weight targets. "
+        "Every quantified ingredient must have its own exact linked addition step. "
+        "For ingredients used in several additions, list the separate quantities explicitly. "
+        "Do not invent gram conversions or targets for pieces or q.b.; use exact grams when appropriate. "
+        "The server rejects incomplete guided structures before any recipe write, even if a client "
+        "has cached older tool instructions. It also reads the saved recipe and checks the exact "
+        "scale targets, linked ingredients, presets, portions and configured machine model. "
+        "Do not report success unless the server confirms the verification. Never repeat a creation "
+        "after an ID has been returned, even if verification fails. Physical TM7 operation is not "
+        "verified remotely; explain this limitation. If the required tools, model or credits are "
+        "unavailable, stop and tell the user rather than improvising an incomplete recipe. "
         "When the user requests different portions of an existing recipe, use "
         "scale_custom_recipe for a read-only proportional draft. Review warnings, "
         "machine/oven times and capacity, show the revised recipe and obtain explicit "
@@ -325,7 +334,9 @@ async def generate_recipe_structure(
     Generate and validate a recipe structure ready for upload to Cookidoo.
 
     Returns a JSON structure to show to the user and then pass to
-    upload_custom_recipe or update_custom_recipe.
+    upload_custom_recipe or update_custom_recipe. Rejects missing or mixed guided
+    steps: every quantified ingredient must have a separate exact ingredient link,
+    and each machine operation must have its own {settings} step.
 
     Args:
         name: Recipe name (required)
@@ -363,7 +374,87 @@ async def generate_recipe_structure(
         )
     except ValidationError as e:
         raise ToolError(f"Validation failed: {e}") from e
+    _guided_targets(recipe)
     return recipe.model_dump_json(indent=2)
+
+
+def _guided_targets(recipe: CustomRecipe) -> list[tuple[int, int | float]]:
+    """Require the guided TM7 format before writes and derive expected scale targets."""
+    errors: list[str] = []
+    linked: dict[str, list[int]] = {}
+    targets: list[tuple[int, int | float]] = []
+    for number, step in enumerate(recipe.steps, 1):
+        if isinstance(step, str):
+            continue
+        if step.settings and (step.text != "{settings}" or len(step.settings) != 1):
+            errors.append(f"Passaggio {number}: usare un passaggio separato con solo {{settings}} e una impostazione.")
+        if step.ingredients and (step.settings or len(step.ingredients) != 1):
+            errors.append(f"Passaggio {number}: separare ciascun ingrediente dalla lavorazione e dagli altri ingredienti.")
+        for link in step.ingredients:
+            linked.setdefault(link.ingredient, []).append(number)
+            if link.text != link.ingredient:
+                errors.append(f"Passaggio {number}: evidenziare quantità e nome completi: {link.ingredient!r}.")
+            expected = _grams(link.ingredient)
+            visible = _grams(link.text)
+            if expected is not None:
+                if visible is None or visible[0] != expected[0]:
+                    errors.append(f"Passaggio {number}: peso visibile non coerente con {link.ingredient!r}.")
+                else:
+                    targets.append((number, expected[0]))
+    for ingredient in recipe.ingredients:
+        # Counted items also need a dedicated linked step; q.b. and optional
+        # unquantified accompaniments do not have a numerical scale target.
+        if not re.match(r"^\s*\d", ingredient):
+            if re.search(r"\b\d+(?:[.,]\d+)?\s*(?:grammi|grammo|grams|gram|gr|g)\b", ingredient, re.IGNORECASE):
+                errors.append(f"{ingredient!r}: indicare la quantità in grammi all\'inizio della riga.")
+            continue
+        appearances = linked.get(ingredient, [])
+        if len(appearances) != 1:
+            errors.append(f"{ingredient!r}: richiesto esattamente un passaggio dedicato e collegato; trovati {len(appearances)}.")
+        if _grams(ingredient) is None and re.search(r"^\s*[\d.,\s/–—+\-]+(?:grammi|grammo|grams|gram|gr|g)\b", ingredient, re.IGNORECASE):
+            errors.append(f"{ingredient!r}: specificare una quantità univoca in grammi.")
+    if errors:
+        raise ToolError("Ricetta guidata non valida; nessun salvataggio eseguito.\n- " + "\n- ".join(errors))
+    return targets
+
+
+async def _verify_saved_recipe(service, recipe_id: str, expected: CustomRecipe,
+                               targets: list[tuple[int, int | float]]) -> str:
+    """Read back persisted data; a write alone is not proof of correct saving."""
+    try:
+        stored, instructions = await service.get_custom_recipe(recipe_id)
+        actual = CustomRecipe.model_validate(_custom_recipe_data(stored, instructions))
+        actual_targets = stored_weight_targets(instructions)
+        devices = [str(getattr(tool, "value", tool)) for tool in getattr(stored, "tools", [])]
+        expected_device = service.settings.device.value
+        issues = []
+        if actual_targets != targets:
+            issues.append(f"obiettivi di pesatura attesi {targets}, salvati {actual_targets}")
+        if devices != [expected_device]:
+            issues.append(f"modello atteso {expected_device}, salvato {devices}")
+        if actual.name != expected.name or actual.servings != expected.servings or actual.ingredients != expected.ingredients:
+            issues.append("titolo, porzioni o lista ingredienti non coincidono")
+        if len(actual.steps) != len(expected.steps):
+            issues.append("numero di passaggi non coincidente")
+        else:
+            for index, (wanted, read) in enumerate(zip(expected.steps, actual.steps), 1):
+                wanted_links = [] if isinstance(wanted, str) else wanted.ingredients
+                read_links = [] if isinstance(read, str) else read.ingredients
+                wanted_settings = [] if isinstance(wanted, str) else wanted.settings
+                read_settings = [] if isinstance(read, str) else read.settings
+                if wanted_links != read_links or wanted_settings != read_settings:
+                    issues.append(f"passaggio {index}: collegamenti o impostazioni macchina non coincidenti")
+        if issues:
+            return ("VERIFICA FALLITA dopo il salvataggio — non dichiarare completata la ricetta "
+                    "e non crearne una nuova. ID: " + recipe_id + "\n- " + "\n- ".join(issues))
+        details = "; ".join(f"passaggio {step}: {amount:g} g" for step, amount in actual_targets) or "nessuno previsto"
+        return (f"VERIFICA SERVER OK: {len(actual_targets)}/{len(targets)} obiettivi di pesatura, "
+                f"modello {expected_device}, ingredienti, porzioni e impostazioni verificati.\n"
+                f"Obiettivi registrati: {details}.\n"
+                "La prova fisica sul Bimby non è eseguita da remoto.")
+    except Exception as exc:
+        return (f"VERIFICA NON COMPLETATA dopo il salvataggio. ID: {recipe_id}. "
+                f"Non creare duplicati; rileggere la ricetta. Errore: {exc}")
 
 
 def _cover_bytes(value: str) -> bytes:
@@ -392,7 +483,10 @@ async def upload_custom_recipe(recipe_json: str) -> str:
     Every new recipe requires an original generated or user-provided photo by default.
     Add cover_image_base64 (actual JPEG/PNG bytes, max 10 MB) to the validated recipe JSON.
     Do not invent image data. If and only if the user requests no cover, add
-    without_image: true instead. Do not retry creation if an ID was already returned.
+    without_image: true instead. The guided steps are validated before the write.
+    After saving, the server reads back the model, ingredients, presets and explicit
+    scale targets; only VERIFICA SERVER OK confirms success. Do not retry creation
+    if an ID was already returned, including after a verification error.
 
     Args:
         recipe_json: Validated recipe JSON with cover_image_base64 (or explicit without_image).
@@ -403,15 +497,18 @@ async def upload_custom_recipe(recipe_json: str) -> str:
     if not isinstance(opt_out, bool) or (image is not None and opt_out):
         raise ToolError("Specify a cover or without_image: true, not both.")
     recipe = _parse_recipe_json(json.dumps(data))
+    targets = _guided_targets(recipe)
     if image is None and not opt_out:
         raise ToolError("Generate a cover and include cover_image_base64 before upload.")
     cover = _cover_bytes(image) if image is not None else None
     try:
-        created = await _get_service().create_custom_recipe(recipe, cover=cover)
+        service = _get_service()
+        created = await service.create_custom_recipe(recipe, cover=cover)
     except Exception as e:
         raise ToolError(f"Upload failed: {e}") from e
-    return (f"Recipe '{created.name}' created.\nRecipe ID: {created.id}\nURL: {created.url}\n"
-            f"Cover: {getattr(created, 'image', None) or 'none'}")
+    verification = await _verify_saved_recipe(service, str(created.id), recipe, targets)
+    return (f"Recipe '{created.name}' saved.\nRecipe ID: {created.id}\nURL: {created.url}\n"
+            f"Cover: {getattr(created, 'image', None) or 'none'}\n{verification}")
 
 
 @mcp.tool(annotations={**WRITE, "destructiveHint": True, "idempotentHint": False})
@@ -420,7 +517,9 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
     Replace the content of an existing custom recipe on Cookidoo.
 
     Get the current version with get_custom_recipe, edit it, show the result to the
-    user and only call this after their explicit approval.
+    user and only call this after their explicit approval. Full recipe updates must
+    pass guided-step validation and post-save read-back verification. A photo-only
+    or device-only change preserves recipe instructions.
 
     Args:
         recipe_id: The custom recipe ID returned by list_custom_recipes
@@ -443,11 +542,14 @@ async def update_custom_recipe(recipe_id: str, recipe_json: str) -> str:
         return (f"Device updated for '{updated.name}'.\nRecipe ID: {updated.id}\n"
                 f"URL: {updated.url}\nStored devices: {device.upper()}")
     recipe = _parse_recipe_json(recipe_json)
+    targets = _guided_targets(recipe)
     try:
-        updated = await _get_service().update_custom_recipe(recipe_id, recipe)
+        service = _get_service()
+        updated = await service.update_custom_recipe(recipe_id, recipe)
     except Exception as e:
         raise ToolError(f"Update failed: {e}") from e
-    return f"Recipe '{updated.name}' updated.\nRecipe ID: {updated.id}\nURL: {updated.url}"
+    verification = await _verify_saved_recipe(service, str(updated.id), recipe, targets)
+    return f"Recipe '{updated.name}' saved.\nRecipe ID: {updated.id}\nURL: {updated.url}\n{verification}"
 
 
 async def _apply_recipe_cover(recipe_id: str, cover: bytes) -> str:
