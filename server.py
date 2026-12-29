@@ -49,6 +49,9 @@ mcp = FastMCP(
         "write recipes in Italian; use one separate guided step per ingredient weighing or "
         "ingredient addition, and a separate guided step for every machine operation. "
         "Never combine ingredient weighing with a cooking preset in the same step by default. "
+        "For a machine-only operation use text exactly {settings}, no verb or trailing "
+        "punctuation, with one settings entry. Put substantive instructions in a separate "
+        "preceding step; this allows TM7 to render a dedicated action card. "
         "Link the full visible ingredient quantity and name to its exact ingredient-list entry. "
         "Write weighed ingredients as unambiguous quantities in grams (e.g. 124 g). "
         "The server encodes matching numeric gram weights as nested scale targets. "
@@ -287,11 +290,13 @@ async def generate_recipe_structure(
             reverse), "dough", "browning", "steaming", "turbo", "rice_cooker", "warm_up",
             "blend". "ingredients" links words of the text to an ingredient line.
             For Italian TM7 recipes, create separate steps by default: one linked ingredient
-            per weighing or addition, and one machine setting per cooking step. Include the
+            per weighing or addition, and one machine setting per cooking step. For a machine-only
+            step, use text exactly {settings} (no prose or punctuation). Put any substantive
+            instructions in the previous step. Include the
             requested quantity in each ingredient's highlighted text. Example, two steps:
             {"text": "Mettere nel boccale 100 g di cipolla.", "ingredients": [
             {"text": "100 g di cipolla", "ingredient": "100 g di cipolla"}]} and
-            {"text": "Cuocere {settings}.", "settings": [{"time": 180,
+            {"text": "{settings}", "settings": [{"time": 180,
             "temperature": "120", "speed": "1"}]}
         servings: Number of servings (default: 4, range: 1-20)
         prep_time: Active preparation time in minutes (default: 30)

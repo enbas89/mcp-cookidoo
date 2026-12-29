@@ -5,6 +5,7 @@ Converts structured steps to and from the Cookidoo annotations that preset the T
 (time, temperature, speed, direction, modes) and link ingredient mentions to the list.
 """
 
+import re
 from collections.abc import Mapping
 
 from cookidoo_api import (
@@ -93,6 +94,16 @@ _ACCESSORIES = {
     "varoma_and_simmering_basket": "VaromaAndSimmeringBasket",
 }
 _SETTINGS = TypeAdapter(StepSettings)
+# A machine-only step is rendered as an action card rather than a prose
+# checklist on TM7 when its single settings annotation covers the entire text.
+# Only strip generic Italian action verbs; preserve meaningful instructions.
+_PURE_IT_ACTION = re.compile(
+    r"\s*(?:(?:cuocere|far cuocere|mescolare|amalgamare|tritare|sminuzzare|"
+    r"frullare|montare|impastare|soffriggere|rosolare|scaldare|riscaldare|"
+    r"emulsionare|polverizzare|sciogliere)\s+)?"
+    r"\{settings\}\s*[.!?]?\s*",
+    re.IGNORECASE,
+)
 
 
 def _words(language: str) -> dict[str, str]:
@@ -191,6 +202,13 @@ def to_instruction(step: str | Step, language: str) -> str | CookidooInstruction
     if isinstance(step, str):
         return step
     text, annotations = step.text, []
+    if (
+        language.split("-")[0].lower() == "it"
+        and len(step.settings) == 1
+        and not step.ingredients
+        and _PURE_IT_ACTION.fullmatch(text)
+    ):
+        text = PLACEHOLDER
     for settings in step.settings:
         slot = render(settings, language)
         position = text.index(PLACEHOLDER)

@@ -301,9 +301,60 @@ def test_italian_render_preserves_wire_settings():
         "time": 300, "temperature": "120", "speed": "soft", "reverse": True
     }), "it-IT")
     payload = wire(instruction)
-    assert payload["text"] == "Cuocere 5 min/120°C/antiorario/velocità cucchiaio."
+    assert payload["text"] == "5 min/120°C/antiorario/velocità cucchiaio"
+    assert payload["annotations"][0]["position"] == {
+        "offset": 0, "length": len(payload["text"].encode("utf-16-le")) // 2,
+    }
+    assert from_raw(payload).text == "{settings}"
     data = payload["annotations"][0]["data"]
     assert data["time"] == 300
     assert data["temperature"] == {"value": "120", "unit": "C"}
     assert data["speed"] == "soft"
     assert data["direction"] == "CCW"
+
+
+
+@pytest.mark.parametrize("text", [
+    "{settings}", "{settings}.", "  Cuocere {settings}. ", "Mescolare {settings}.",
+    "Far cuocere {settings}", "TRITARE {settings}!",
+])
+def test_tm7_single_machine_operation_is_entire_action(text):
+    original = step(text, {"time": 300, "temperature": "120", "speed": "soft", "reverse": True})
+    payload = wire(to_instruction(original, "it-IT"))
+    assert payload["text"] == "5 min/120°C/antiorario/velocità cucchiaio"
+    assert payload["annotations"][0]["position"] == {
+        "offset": 0, "length": len(payload["text"].encode("utf-16-le")) // 2,
+    }
+    assert original.text == text
+
+
+@pytest.mark.parametrize("text", [
+    "Cuocere senza misurino {settings}.",
+    "Cuocere {settings}, poi trasferire nella ciotola.",
+])
+def test_tm7_meaningful_instruction_is_not_removed(text):
+    original = step(text, {"time": 300, "temperature": "120", "speed": "1"})
+    payload = wire(to_instruction(original, "it-IT"))
+    assert payload["text"] == text.replace("{settings}", "5 min/120°C/velocità 1")
+
+
+def test_tm7_multiple_settings_remain_intact():
+    original = step(
+        "Cuocere {settings}, poi mescolare {settings}.",
+        {"time": 60, "speed": "1"},
+        {"time": 10, "speed": "3"},
+    )
+    payload = wire(to_instruction(original, "it-IT"))
+    assert payload["text"] == "Cuocere 1 min/velocità 1, poi mescolare 10 sec/velocità 3."
+    assert len(payload["annotations"]) == 2
+
+
+def test_tm7_cooking_step_preserves_ingredient_with_context():
+    original = step(
+        "Aggiungere 10 g di olio e mescolare {settings}.",
+        {"time": 10, "speed": "3"},
+        ingredients=[{"text": "10 g di olio", "ingredient": "10 g di olio"}],
+    )
+    instruction = to_instruction(original, "it-IT")
+    assert instruction.text == "Aggiungere 10 g di olio e mescolare 10 sec/velocità 3."
+    assert len(instruction.annotations) == 2

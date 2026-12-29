@@ -156,3 +156,8 @@ Every new recipe requires an approved original or authorized photo by default. G
 ### TM7 guided weighing
 
 Use an explicit amount in grams in both each ingredient-list entry and the linked phrase in its own weighing step. The server enriches matching, unambiguous amounts with nested `VOLUME` annotations (numeric gram targets). It does not infer weights from piece counts, volume units, ambiguous ranges or partial quantities. `get_custom_recipe` reports gram targets found in stored annotations, not amounts inferred from the text. Actual automatic check-off depends on the TM7 and its Auto Tick settings; verify on the device.
+
+
+### TM7 machine-operation cards
+
+For an Italian TM7 machine-only step, use `text: "{settings}"` with exactly one preset and no ingredient links. The encoder normalizes only simple generic verbs and terminal punctuation in such a step, so the machine annotation covers the entire text. This matches the dedicated action-card shape reported by other TM7 integrations, not a prose checklist with an embedded action. Keep substantive instructions intact and put them in a separate step before the operation. Completion and automatic advancement still need on-device verification.
