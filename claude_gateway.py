@@ -1,108 +1,172 @@
-"""Authenticated public MCP ingress; preserve the existing private MCP listener."""
-import asyncio
+"""Authenticated public MCP ingress using only the Python standard library."""
 import hashlib
 import hmac
+import http.client
 import os
 import re
 import signal
 import subprocess
-import sys
-from contextlib import asynccontextmanager
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import httpx
-import uvicorn
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
-from starlette.routing import Route
-
-UPSTREAM = "http://127.0.0.1:8000/mcp"
 MAX_BODY = 24 * 1024 * 1024
 REQUEST_HEADERS = {"accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"}
 RESPONSE_HEADERS = {"content-type", "mcp-session-id", "mcp-protocol-version", "cache-control", "retry-after", "x-accel-buffering"}
 
-def authorized(request: Request) -> bool:
-    expected = os.environ.get("CLAUDE_API_KEY_SHA256", "")
-    values = request.headers.getlist("authorization")
-    if not re.fullmatch(r"[a-f0-9]{64}", expected) or len(values) != 1:
-        return False
-    scheme, sep, token = values[0].partition(" ")
-    if scheme.lower() != "bearer" or not sep or not token or len(token) > 256:
-        return False
-    actual = hashlib.sha256(token.encode()).hexdigest()
-    return hmac.compare_digest(actual, expected)
+class Gateway(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "Cookidoo-MCP"
+    sys_version = ""
 
-@asynccontextmanager
-async def lifespan(app):
-    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5, read=None, write=60, pool=10),
-                                 trust_env=False, follow_redirects=False) as client:
-        app.state.client = client
-        yield
+    def log_message(self, *_):
+        # Do not log request paths, Authorization, or recipe payloads.
+        pass
 
-async def proxy(request: Request):
-    if not authorized(request):
-        return Response("Unauthorized", status_code=401,
-                        headers={"WWW-Authenticate": 'Bearer realm="Cookidoo MCP"'})
-    # Explicit, fixed upstream; never forward client credentials or proxy headers.
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_BODY:
-            return Response("Payload too large", status_code=413)
-        body.extend(chunk)
-    headers = {k: v for k, v in request.headers.items() if k.lower() in REQUEST_HEADERS}
-    headers["accept-encoding"] = "identity"
-    client = request.app.state.client
-    try:
-        upstream = await client.send(client.build_request(
-            request.method, UPSTREAM, headers=headers, content=bytes(body)
-        ), stream=True)
-    except httpx.HTTPError:
-        return Response("MCP temporarily unavailable", status_code=503)
-    response_headers = {k: v for k, v in upstream.headers.items() if k.lower() in RESPONSE_HEADERS}
-    async def stream():
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(60)
+
+    def reply(self, status, body=b"", headers=None):
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def authorized(self):
+        expected = os.environ.get("CLAUDE_API_KEY_SHA256", "")
+        values = self.headers.get_all("Authorization") or []
+        if not re.fullmatch(r"[a-f0-9]{64}", expected) or len(values) != 1:
+            return False
+        scheme, sep, token = values[0].partition(" ")
+        return (scheme.lower() == "bearer" and bool(sep) and 0 < len(token) <= 256
+                and hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected))
+
+    def read_body(self):
+        lengths = self.headers.get_all("Content-Length") or []
+        transfers = self.headers.get_all("Transfer-Encoding") or []
+        if len(lengths) > 1 or len(transfers) > 1 or (lengths and transfers):
+            raise ValueError("ambiguous request framing")
+        if transfers:
+            if transfers[0].lower() != "chunked":
+                raise ValueError("unsupported transfer encoding")
+            body = bytearray()
+            while True:
+                line = self.rfile.readline(128)
+                if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
+                    raise ValueError("invalid chunk")
+                size = int(line.strip(), 16)
+                if size == 0:
+                    if self.rfile.readline(128) != b"\r\n":
+                        raise ValueError("unexpected trailer")
+                    return bytes(body)
+                if len(body) + size > MAX_BODY:
+                    raise OverflowError
+                chunk = self.rfile.read(size)
+                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                    raise ValueError("truncated chunk")
+                body.extend(chunk)
+        if not lengths:
+            return b""
+        if not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise ValueError("invalid length")
+        size = int(lengths[0])
+        if size > MAX_BODY:
+            raise OverflowError
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError("truncated body")
+        return body
+
+    def handle_expect_100(self):
+        if self.path != "/mcp" or not self.authorized():
+            self.reply(401, b"Unauthorized", {"WWW-Authenticate": 'Bearer realm="Cookidoo MCP"'})
+            return False
+        return super().handle_expect_100()
+
+    def handle_request(self):
+        self.close_connection = True
+        if self.path == "/health" and self.command in ("GET", "HEAD"):
+            return self.reply(200, b"OK")
+        if self.path != "/mcp":
+            return self.reply(404)
+        if not self.authorized():
+            return self.reply(401, b"Unauthorized", {"WWW-Authenticate": 'Bearer realm="Cookidoo MCP"'})
+        if self.command not in ("GET", "POST", "DELETE"):
+            return self.reply(405)
         try:
-            async for chunk in upstream.aiter_bytes():
-                yield chunk
+            body = self.read_body()
+        except OverflowError:
+            return self.reply(413)
+        except (ValueError, OSError):
+            return self.reply(400)
+        headers = {key: value for key, value in self.headers.items()
+                   if key.lower() in REQUEST_HEADERS}
+        headers["Accept-Encoding"] = "identity"
+        conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=15)
+        try:
+            conn.request(self.command, "/mcp", body=body, headers=headers)
+            if conn.sock:
+                conn.sock.settimeout(None)
+            upstream = conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            return self.reply(503, b"MCP temporarily unavailable")
+        try:
+            self.send_response(upstream.status)
+            for key, value in upstream.getheaders():
+                if key.lower() in RESPONSE_HEADERS:
+                    self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if upstream.status not in (204, 304):
+                while True:
+                    chunk = upstream.read1(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (OSError, http.client.HTTPException):
+            pass
         finally:
-            await upstream.aclose()
-    return StreamingResponse(stream(), status_code=upstream.status_code, headers=response_headers)
+            conn.close()
 
-async def health(request: Request):
-    return Response("OK", media_type="text/plain")
+    do_GET = do_POST = do_DELETE = do_HEAD = do_OPTIONS = handle_request
 
-app = Starlette(routes=[
-    Route("/mcp", proxy, methods=["GET", "POST", "DELETE"]),
-    Route("/health", health, methods=["GET"]),
-], lifespan=lifespan)
-
-async def run():
-    # Keep the original CLI invocation and private address unchanged.
+def run():
     backend = subprocess.Popen([
-        os.path.join(os.path.dirname(sys.executable), "fastmcp"), "run", "/app/server.py",
+        "/app/.venv/bin/fastmcp", "run", "/app/server.py",
         "--transport", "http", "--host", "0.0.0.0", "--port", "8000", "--path", "/mcp",
     ])
-    config = uvicorn.Config(app, host="0.0.0.0", port=8080, access_log=False,
-                            log_level="info", proxy_headers=False)
-    server = uvicorn.Server(config)
-    async def monitor():
-        while backend.poll() is None and not server.should_exit:
-            await asyncio.sleep(.5)
-        if backend.poll() is not None:
-            server.should_exit = True
-    task = asyncio.create_task(monitor())
+    gateway = None
+    stop = threading.Event()
+    def shutdown(*_):
+        stop.set()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
     try:
-        await server.serve()
+        gateway = ThreadingHTTPServer(("0.0.0.0", 8080), Gateway)
+        gateway.daemon_threads = True
+        gateway.timeout = 0.5
+        print("Claude MCP gateway listening on protected port 8080", flush=True)
+        while not stop.is_set() and backend.poll() is None:
+            gateway.handle_request()
     finally:
-        task.cancel()
+        if gateway is not None:
+            gateway.server_close()
         if backend.poll() is None:
             backend.terminate()
             try:
-                await asyncio.to_thread(backend.wait, 10)
+                backend.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 backend.kill()
                 backend.wait()
-    if backend.returncode not in (0, -signal.SIGTERM, None):
+    if not stop.is_set():
         raise SystemExit(1)
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    run()
