@@ -62,7 +62,16 @@ mcp = FastMCP(
         "Link the full visible ingredient quantity and name to its exact ingredient-list entry. "
         "Write weighed ingredients as unambiguous quantities in grams (e.g. 124 g). "
         "The server encodes matching numeric gram weights as nested scale targets. "
-        "Every quantified ingredient must have its own exact linked addition step. "
+        "For every weighed ingredient intended for use outside the mixing bowl, use a dedicated "
+        "linked weighing step: place an empty suitable container on the Bimby lid and weigh "
+        "the exact gram quantity there, then use a separate plain-text step for cutting, "
+        "adding to an external bowl, topping or other manual preparation. Never send the "
+        "ingredient into the mixing bowl merely to weigh it. Do not combine external use "
+        "and weighing in a single linked step or re-link the already weighed ingredient. "
+        "Example: 'Posizionare un recipiente sul coperchio del Bimby e pesare 150 g di "
+        "pomodorini.' (linked); next, 'Tagliare i pomodorini a metà e aggiungerli alla pasta "
+        "nella ciotola.' (plain text). "
+        "Every quantified ingredient must have its own exact linked weighing or addition step. "
         "For ingredients used in several additions, list the separate quantities explicitly. "
         "Do not invent gram conversions or targets for pieces or q.b.; use exact grams when appropriate. "
         "The server rejects incomplete guided structures before any recipe write, even if a client "
@@ -416,7 +425,10 @@ async def generate_recipe_structure(
             per weighing or addition, and one machine setting per cooking step. For a machine-only
             step, use text exactly {settings} (no prose or punctuation). Put any substantive
             instructions in the previous step. Include the
-            requested quantity in each ingredient's highlighted text. Example, two steps:
+            requested quantity in each ingredient's highlighted text. For an ingredient used
+            outside the mixing bowl, weigh it in a suitable container on the Bimby lid in
+            its own linked step, then add or cut it in a separate plain-text step without
+            linking it again. Example, two steps:
             {"text": "Mettere nel boccale 100 g di cipolla.", "ingredients": [
             {"text": "100 g di cipolla", "ingredient": "100 g di cipolla"}]} and
             {"text": "{settings}", "settings": [{"time": 180,
@@ -442,6 +454,57 @@ async def generate_recipe_structure(
     return recipe.model_dump_json(indent=2)
 
 
+# The rule applies to the shared Italian recipe workflow, independent of client.
+_EXTERNAL_DESTINATION = re.compile(
+    r"\b(?:in|nella|nelle|nel|nei|sulla|sul|sulle|sui|all[aoe]|al|a)\s+"
+    r"(?:(?:una?|la|le|il|lo|i|gli|propria|apposita|altra)\s+)*"
+    r"(?:ciotol[ae]|terrina|insalatiera|piatt[oi]|tegli[ae]|padell[ae]|"
+    r"pentol[ae]|casseruol[ae]|recipient[ei]|contenitor[ei]|vassoio|stampo|"
+    r"pasta|insalata|impasto|composto|superficie|pirofila|coppett[ae]|bicchier[ei])\b|"
+    r"\b(?:a parte|fuori dal boccale|all['’]esterno del boccale)\b",
+    re.IGNORECASE,
+)
+_PLACE_ON_LID = re.compile(
+    r"\b(?:posizionare|appoggiare|mettere|collocare|porre)\b.*?"
+    r"\b(?:recipient[ei]|contenitor[ei]|ciotol[ae]|terrina|piatt[oi])\b.*?"
+    r"\b(?:sul|sopra il|sopra al)\s+coperchio\b", re.IGNORECASE,
+)
+_WEIGH = re.compile(r"\bpesare\b", re.IGNORECASE)
+_MANUAL_ACTION = re.compile(
+    r"\b(?:(?:aggiung|un|vers|trasfer|distribu|guarn|decor|tagli|affett|"
+    r"trit|mescol|amalgam|cond|sbucci|incorpor|cosparg|serv|mett|appoggi|"
+    r"cuoc)(?:are|ere|ire|ar(?:lo|la|li|le)|er(?:lo|la|li|le)|ir(?:lo|la|li|le))|"
+    r"tenere da parte)\b", re.IGNORECASE,
+)
+
+
+def _external_weighing_error(text: str, ingredient_text: str) -> str | None:
+    """Reject explicit external-destination weighing instructions that mix operations.
+
+    Natural-language detection is deliberately conservative; the server's client
+    instructions also require the canonical two-step pattern for all external uses.
+    """
+    before, _, after = text.partition(ingredient_text)
+    context = before + " " + after
+    lid = _PLACE_ON_LID.search(context)
+    weigh = _WEIGH.search(context)
+    external = _EXTERNAL_DESTINATION.search(context)
+    # A standard direct addition to the mixing bowl needs no separate container.
+    if not external and not lid:
+        return None
+    if not lid or not weigh or weigh.start() < lid.end():
+        return ("per ingredienti destinati fuori dal boccale, posizionare un recipiente "
+                "sul coperchio del Bimby e pesare in un passaggio collegato dedicato; "
+                "eseguire l'aggiunta o la preparazione in un passaggio separato.")
+    # Only the container placement and weighing belong to this linked step.
+    actions = [m for m in _MANUAL_ACTION.finditer(context)
+               if m.start() < lid.start() or m.start() >= weigh.end()]
+    if actions:
+        return ("non combinare la pesatura nel recipiente sul coperchio con "
+                "l'aggiunta o la preparazione; usare un passaggio di testo separato.")
+    return None
+
+
 def _guided_targets(recipe: CustomRecipe) -> list[tuple[int, int | float]]:
     """Require the guided TM7 format before writes and derive expected scale targets."""
     errors: list[str] = []
@@ -465,6 +528,9 @@ def _guided_targets(recipe: CustomRecipe) -> list[tuple[int, int | float]]:
                     errors.append(f"Passaggio {number}: peso visibile non coerente con {link.ingredient!r}.")
                 else:
                     targets.append((number, expected[0]))
+                    external_error = _external_weighing_error(step.text, link.text)
+                    if external_error:
+                        errors.append(f"Passaggio {number}: {external_error}")
     for ingredient in recipe.ingredients:
         # Counted items also need a dedicated linked step; q.b. and optional
         # unquantified accompaniments do not have a numerical scale target.
