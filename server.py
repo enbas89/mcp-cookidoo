@@ -78,8 +78,8 @@ mcp = FastMCP(
         "available image-generation tool (or use a user-supplied authorized photo). Show the "
         "recipe and cover to the user for approval; then upload both together. Pass the "
         "actual JPEG/PNG base64 bytes in cover_image_base64 inside recipe_json. Never invent "
-        "base64 or a photo URL. Only skip the photo when the user explicitly requests it, "
-        "using without_image: true. For existing recipes preserve the cover unless the user "
+        "base64 or a photo URL. A cover is mandatory for every new recipe, without exception. "
+        "If a valid cover is unavailable, stop before uploading. For existing recipes preserve the cover unless the user "
         "requests a change; use set_custom_recipe_image for photo-only updates."
     ),
     lifespan=lifespan,
@@ -539,27 +539,26 @@ async def upload_custom_recipe(recipe_json: str) -> str:
     Create a brand new custom recipe on the user's Cookidoo account.
 
     Only call this after the user explicitly approved the recipe and cover.
-    Every new recipe requires an original generated or user-provided photo by default.
+    Every new recipe requires an original generated or user-provided photo, without exception.
     Add cover_image_base64 (actual JPEG/PNG bytes, max 10 MB) to the validated recipe JSON.
-    Do not invent image data. If and only if the user requests no cover, add
-    without_image: true instead. The guided steps are validated before the write.
+    Do not invent image data. If a valid cover is unavailable, do not call this tool.
+    Both the cover and guided steps are validated before the write.
     After saving, the server reads back the model, ingredients, presets and explicit
     scale targets; only VERIFICA SERVER OK confirms success. Do not retry creation
     if an ID was already returned, including after a verification error.
 
     Args:
-        recipe_json: Validated recipe JSON with cover_image_base64 (or explicit without_image).
+        recipe_json: Validated recipe JSON with mandatory cover_image_base64.
     """
     data = _recipe_object(recipe_json)
+    if "without_image" in data:
+        raise ToolError("without_image is no longer supported. A valid cover is mandatory.")
     image = data.pop("cover_image_base64", None)
-    opt_out = data.pop("without_image", False)
-    if not isinstance(opt_out, bool) or (image is not None and opt_out):
-        raise ToolError("Specify a cover or without_image: true, not both.")
+    if image is None:
+        raise ToolError("A valid cover_image_base64 is mandatory for every new recipe.")
+    cover = _cover_bytes(image)
     recipe = _parse_recipe_json(json.dumps(data))
     targets = _guided_targets(recipe)
-    if image is None and not opt_out:
-        raise ToolError("Generate a cover and include cover_image_base64 before upload.")
-    cover = _cover_bytes(image) if image is not None else None
     try:
         service = _get_service()
         created = await service.create_custom_recipe(recipe, cover=cover)
