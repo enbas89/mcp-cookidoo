@@ -4,7 +4,10 @@ Cookidoo MCP Server
 Main server file containing MCP tool definitions for interacting with Cookidoo.
 """
 
+import hashlib
+import hmac
 import json
+import os
 import re
 import tomllib
 from collections.abc import AsyncIterator
@@ -78,8 +81,10 @@ mcp = FastMCP(
         "available image-generation tool (or use a user-supplied authorized photo). Show the "
         "recipe and cover to the user for approval; then upload both together. Pass the "
         "actual JPEG/PNG base64 bytes in cover_image_base64 inside recipe_json. Never invent "
-        "base64 or a photo URL. A cover is mandatory for every new recipe, without exception. "
-        "If a valid cover is unavailable, stop before uploading. For existing recipes preserve the cover unless the user "
+        "base64 or a photo URL. A cover is mandatory through the ChatGPT connector. "
+        "The authenticated Claude family connector alone may save without a cover when unavailable; "
+        "show the recipe and obtain explicit approval before upload, optionally using without_image: true. "
+        "In all other cases stop if no valid cover is available. For existing recipes preserve the cover unless the user "
         "requests a change; use set_custom_recipe_image for photo-only updates."
     ),
     lifespan=lifespan,
@@ -533,30 +538,45 @@ def _recipe_object(value: str) -> dict:
     return obj
 
 
+def _verified_claude_cover_permission(data: dict) -> bool:
+    """Only the authenticated ingress may authorize a coverless creation."""
+    signature = data.pop("_claude_cover_permission", None)
+    secret = os.environ.get("COOKIDOO_CLAUDE_INTERNAL_KEY", "")
+    if not secret or not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature):
+        return False
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
 @mcp.tool(annotations=WRITE)
 async def upload_custom_recipe(recipe_json: str) -> str:
     """
     Create a brand new custom recipe on the user's Cookidoo account.
 
-    Only call this after the user explicitly approved the recipe and cover.
-    Every new recipe requires an original generated or user-provided photo, without exception.
+    Only call this after the user explicitly approved the recipe and any cover.
+    ChatGPT requires an original generated or authorized user-provided photo.
     Add cover_image_base64 (actual JPEG/PNG bytes, max 10 MB) to the validated recipe JSON.
-    Do not invent image data. If a valid cover is unavailable, do not call this tool.
-    Both the cover and guided steps are validated before the write.
+    Only the authenticated Claude family connector may omit the cover or use without_image: true.
+    Do not invent image data. The server independently checks the connector permission.
+    Any supplied image and all guided steps are validated before the write.
     After saving, the server reads back the model, ingredients, presets and explicit
     scale targets; only VERIFICA SERVER OK confirms success. Do not retry creation
     if an ID was already returned, including after a verification error.
 
     Args:
-        recipe_json: Validated recipe JSON with mandatory cover_image_base64.
+        recipe_json: Validated recipe JSON with cover_image_base64, except the authenticated Claude connector.
     """
     data = _recipe_object(recipe_json)
-    if "without_image" in data:
-        raise ToolError("without_image is no longer supported. A valid cover is mandatory.")
+    claude_permission = _verified_claude_cover_permission(data)
+    opt_out_present = "without_image" in data
+    opt_out = data.pop("without_image", False)
     image = data.pop("cover_image_base64", None)
-    if image is None:
-        raise ToolError("A valid cover_image_base64 is mandatory for every new recipe.")
-    cover = _cover_bytes(image)
+    if opt_out_present and (not claude_permission or opt_out is not True or image is not None):
+        raise ToolError("without_image: true is available only through the authenticated Claude connector without a cover.")
+    if image is None and not claude_permission:
+        raise ToolError("A valid cover_image_base64 is mandatory for every new recipe on this connector.")
+    cover = _cover_bytes(image) if image is not None else None
     recipe = _parse_recipe_json(json.dumps(data))
     targets = _guided_targets(recipe)
     try:
