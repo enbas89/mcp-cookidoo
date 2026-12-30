@@ -2,8 +2,10 @@
 import hashlib
 import hmac
 import http.client
+import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import threading
@@ -12,6 +14,47 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY = 24 * 1024 * 1024
 REQUEST_HEADERS = {"accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"}
 RESPONSE_HEADERS = {"content-type", "mcp-session-id", "mcp-protocol-version", "cache-control", "retry-after", "x-accel-buffering"}
+
+def authorize_claude_recipe(body: bytes) -> bytes:
+    """Sign coverless uploads only after gateway authentication, never trust caller markers."""
+    secret = os.environ.get("COOKIDOO_CLAUDE_INTERNAL_KEY", "")
+    if not secret:
+        return body
+    try:
+        rpc = json.loads(body)
+    except (ValueError, UnicodeError):
+        return body
+    messages = rpc if isinstance(rpc, list) else [rpc]
+    modified = False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("method") != "tools/call":
+            continue
+        params = message.get("params")
+        if not isinstance(params, dict) or params.get("name") != "upload_custom_recipe":
+            continue
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict) or not isinstance(arguments.get("recipe_json"), str):
+            continue
+        try:
+            recipe = json.loads(arguments["recipe_json"])
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(recipe, dict):
+            continue
+        # The marker is internal; do not allow clients to supply or retain one.
+        had_marker = "_claude_cover_permission" in recipe
+        recipe.pop("_claude_cover_permission", None)
+        if recipe.get("cover_image_base64") is None:
+            canonical = json.dumps(recipe, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            recipe["_claude_cover_permission"] = hmac.new(
+                secret.encode(), canonical.encode(), hashlib.sha256
+            ).hexdigest()
+        elif not had_marker:
+            continue
+        arguments["recipe_json"] = json.dumps(recipe, ensure_ascii=True, separators=(",", ":"))
+        modified = True
+    return json.dumps(rpc, ensure_ascii=True, separators=(",", ":")).encode() if modified else body
+
 
 class Gateway(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -104,6 +147,8 @@ class Gateway(BaseHTTPRequestHandler):
             return self.reply(413)
         except (ValueError, OSError):
             return self.reply(400)
+        if self.command == "POST":
+            body = authorize_claude_recipe(body)
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() in REQUEST_HEADERS}
         headers["Accept-Encoding"] = "identity"
@@ -138,6 +183,8 @@ class Gateway(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = do_HEAD = do_OPTIONS = handle_request
 
 def run():
+    # A fresh secret lives only inside this deployment and its private backend.
+    os.environ["COOKIDOO_CLAUDE_INTERNAL_KEY"] = secrets.token_hex(32)
     backend = subprocess.Popen([
         "/app/.venv/bin/fastmcp", "run", "/app/server.py",
         "--transport", "http", "--host", "0.0.0.0", "--port", "8000", "--path", "/mcp",
